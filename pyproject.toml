@@ -35,6 +35,13 @@ dependencies = [
   "anyio>=4.0",
 ]
 
+[tool.uv.sources]
+# voussoir and ctxforge are sibling repos, not on PyPI (PyPI only has an old
+# voussoir 0.5.x and an unrelated ctxforge). Point uv at the local checkouts
+# so `uv sync` resolves impost's `voussoir` extra against them.
+voussoir = { path = "../voussoir", editable = true }
+ctxforge = { path = "../ctxforge", editable = true }
+
 [project.optional-dependencies]
 voussoir = ["voussoir>=1.1.0"]
 # voussoir-e2e: extras needed for the F2 e2e to collect voussoir's full
