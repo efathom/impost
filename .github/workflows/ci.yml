@@ -17,11 +17,17 @@ jobs:
 
       # voussoir is a sibling repo, not published to PyPI (PyPI only has an
       # old 0.5.x). Install it from source so impost's `voussoir` extra
-      # resolves against the local checkout.
+      # resolves against the local checkout. voussoir in turn depends on
+      # ctxforge via a relative path (`../ctxforge`), so check that out as a
+      # sibling too.
       - uses: actions/checkout@v7
         with:
           repository: efathom/voussoir
           path: voussoir
+      - uses: actions/checkout@v7
+        with:
+          repository: efathom/ctxforge
+          path: ctxforge
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -56,6 +62,10 @@ jobs:
         with:
           repository: efathom/voussoir
           path: voussoir
+      - uses: actions/checkout@v7
+        with:
+          repository: efathom/ctxforge
+          path: ctxforge
 
       - uses: astral-sh/setup-uv@v6
         with:
