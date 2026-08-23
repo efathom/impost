@@ -15,12 +15,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # voussoir is a sibling repo, not published to PyPI (PyPI only has an
+      # old 0.5.x). Install it from source so impost's `voussoir` extra
+      # resolves against the local checkout.
+      - uses: actions/checkout@v7
+        with:
+          repository: efathom/voussoir
+          path: voussoir
+
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
 
       - name: Install
-        run: uv sync --extra dev --extra voussoir
+        run: |
+          uv venv --python 3.12
+          uv pip install -e "voussoir[mcp,a2a,mem-sqlite,yase,observability]"
+          uv pip install -e ".[dev,voussoir]"
 
       - name: Lint
         run: |
@@ -41,12 +52,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/checkout@v7
+        with:
+          repository: efathom/voussoir
+          path: voussoir
+
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
 
       - name: Install
-        run: uv sync --extra dev --extra voussoir --extra voussoir-e2e
+        run: |
+          uv venv --python 3.12
+          uv pip install -e "voussoir[mcp,a2a,mem-sqlite,yase,observability]"
+          uv pip install -e ".[dev,voussoir,voussoir-e2e]"
 
       # The e2e and postgres tiers, including the multi-host coordinator
       # scenarios. Kept out of the main job so the fast gate stays fast.
