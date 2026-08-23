@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: uv sync --extra dev --extra voussoir
+
+      - name: Lint
+        run: |
+          uv run ruff check src/impost tests
+          uv run ruff format --check src/impost tests
+
+      - name: Type check
+        run: uv run mypy src/impost
+
+      # The fast gate: unit tests excluding e2e and postgres. Kept out of the
+      # slow job so the common path stays quick.
+      - name: Unit tests
+        run: uv run pytest -m "not e2e and not postgres" --cov=impost --cov-report=term-missing
+
+  slow-tests:
+    name: Full test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: uv sync --extra dev --extra voussoir --extra voussoir-e2e
+
+      # The e2e and postgres tiers, including the multi-host coordinator
+      # scenarios. Kept out of the main job so the fast gate stays fast.
+      - name: E2E tests
+        run: uv run pytest -m e2e --no-cov -v
+
+      - name: Postgres tests
+        run: uv run pytest -m postgres --no-cov -v
