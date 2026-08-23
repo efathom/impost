@@ -22,11 +22,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: efathom/voussoir
-          path: voussoir
+          path: ../voussoir
       - uses: actions/checkout@v7
         with:
           repository: efathom/ctxforge
-          path: ctxforge
+          path: ../ctxforge
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -57,11 +57,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: efathom/voussoir
-          path: voussoir
+          path: ../voussoir
       - uses: actions/checkout@v7
         with:
           repository: efathom/ctxforge
-          path: ctxforge
+          path: ../ctxforge
 
       - uses: astral-sh/setup-uv@v6
         with:
