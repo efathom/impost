@@ -18,15 +18,12 @@ jobs:
       # voussoir and ctxforge are sibling repos, not on PyPI (PyPI only has an
       # old voussoir 0.5.x and an unrelated ctxforge). pyproject.toml's
       # [tool.uv.sources] points at them via `../voussoir` / `../ctxforge`, so
-      # check them out as siblings for `uv sync`.
-      - uses: actions/checkout@v7
-        with:
-          repository: efathom/voussoir
-          path: ../voussoir
-      - uses: actions/checkout@v7
-        with:
-          repository: efathom/ctxforge
-          path: ../ctxforge
+      # clone them as siblings for `uv sync`. (git clone rather than
+      # actions/checkout: checkout's `path` can't escape the workspace dir.)
+      - name: Clone voussoir
+        run: git clone --depth 1 https://github.com/efathom/voussoir.git ../voussoir
+      - name: Clone ctxforge
+        run: git clone --depth 1 https://github.com/efathom/ctxforge.git ../ctxforge
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -54,14 +51,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/checkout@v7
-        with:
-          repository: efathom/voussoir
-          path: ../voussoir
-      - uses: actions/checkout@v7
-        with:
-          repository: efathom/ctxforge
-          path: ../ctxforge
+      - name: Clone voussoir
+        run: git clone --depth 1 https://github.com/efathom/voussoir.git ../voussoir
+      - name: Clone ctxforge
+        run: git clone --depth 1 https://github.com/efathom/ctxforge.git ../ctxforge
 
       - uses: astral-sh/setup-uv@v6
         with:
