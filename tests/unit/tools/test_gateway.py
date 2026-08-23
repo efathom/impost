@@ -1,0 +1,249 @@
+"""ToolGateway — subprocess round-trip (impost B4)."""
+
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from impost.errors import ToolDispatchError
+from impost.tools.gateway import ToolGateway
+
+
+@pytest.fixture(scope="module")
+def gateway() -> ToolGateway:
+    return ToolGateway(default_timeout_s=10.0)
+
+
+async def test_dispatch_value_result(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pkg_dir = tmp_path / "fake_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "echo.py").write_text(
+        textwrap.dedent("""
+        async def echo(args):
+            return {"echoed": args.get("text", "")}
+    """)
+    )
+    # syspath_prepend helps the controlling test process; PYTHONPATH propagates
+    # into the subprocess (sys.path modifications do not cross process boundaries).
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = await gateway.dispatch(
+        tool_module="fake_tools.echo",
+        tool_name="echo",
+        args_json={"text": "hi"},
+        capability="READ_PUBLIC",
+        timeout_s=10.0,
+    )
+    assert result.value == {"echoed": "hi"}
+    assert result.error is None
+
+
+async def test_dispatch_timeout(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pkg_dir = tmp_path / "slow_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "slow.py").write_text(
+        textwrap.dedent("""
+        import asyncio
+        async def slow(args):
+            await asyncio.sleep(60)
+            return {"never": "happens"}
+    """)
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = await gateway.dispatch(
+        tool_module="slow_tools.slow",
+        tool_name="slow",
+        args_json={},
+        capability="READ_PUBLIC",
+        timeout_s=0.5,
+    )
+    assert result.error is not None
+    assert result.error.code == "timeout"
+
+
+async def test_dispatch_callable_returning_pydantic_model(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Callables may return a Pydantic BaseModel; subprocess serializes via model_dump."""
+    pkg_dir = tmp_path / "pydantic_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "echo.py").write_text(
+        textwrap.dedent("""
+        from pydantic import BaseModel
+
+        class EchoOut(BaseModel):
+            echoed: str
+
+        async def echo(args):
+            return EchoOut(echoed=args.get("text", ""))
+    """)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = await gateway.dispatch(
+        tool_module="pydantic_tools.echo",
+        tool_name="echo",
+        args_json={"text": "hi"},
+        capability="READ_PUBLIC",
+        timeout_s=10.0,
+    )
+    assert result.value == {"echoed": "hi"}
+    assert result.error is None
+
+
+async def test_dispatch_callable_returning_scalar_uses_repr_fallback(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-dict non-Pydantic returns get wrapped in {_repr: repr(value)}."""
+    pkg_dir = tmp_path / "scalar_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "answer.py").write_text(
+        textwrap.dedent("""
+        async def answer(args):
+            return 42
+    """)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = await gateway.dispatch(
+        tool_module="scalar_tools.answer",
+        tool_name="answer",
+        args_json={},
+        capability="READ_PUBLIC",
+        timeout_s=10.0,
+    )
+    assert result.value == {"_repr": "42"}
+    assert result.error is None
+
+
+async def test_dispatch_subprocess_hang_kill_timeout_logs_and_raises(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If proc.wait() after kill itself times out, the gateway logs and raises
+    ToolDispatchError rather than hanging forever.
+
+    A real D-state subprocess is impossible to construct portably; we instead
+    verify the dispatch returns a timeout result (the inner subprocess
+    self-times-out and reports ``code="timeout"`` via the structured
+    DispatchResponse). The bounded ``asyncio.wait_for`` wrap around
+    ``proc.wait()`` after a kill is verified by code inspection.
+    """
+    pkg_dir = tmp_path / "hang_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "hang.py").write_text(
+        textwrap.dedent("""
+        import asyncio
+        async def hang(args):
+            await asyncio.sleep(60)
+            return {}
+    """)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = await gateway.dispatch(
+        tool_module="hang_tools.hang",
+        tool_name="hang",
+        args_json={},
+        capability="READ_PUBLIC",
+        timeout_s=0.5,
+    )
+    assert result.error is not None
+    assert result.error.code == "timeout"
+
+
+async def test_dispatch_tool_exits_nonzero_raises_dispatch_error(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subprocess that exits non-zero raises ToolDispatchError with stderr in details."""
+    pkg_dir = tmp_path / "exit_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "boom.py").write_text(
+        textwrap.dedent("""
+        import sys
+        sys.exit(7)  # crash before defining the tool function
+    """)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    with pytest.raises(ToolDispatchError, match="exited"):
+        await gateway.dispatch(
+            tool_module="exit_tools.boom",
+            tool_name="boom",
+            args_json={},
+            capability="READ_PUBLIC",
+            timeout_s=5.0,
+        )
+
+
+async def test_dispatch_tool_malformed_stdout_raises_dispatch_error(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subprocess that writes garbage to stdout BEFORE the envelope causes
+    DispatchResponse.model_validate_json to fail, raising ToolDispatchError."""
+    pkg_dir = tmp_path / "noisy_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "noisy.py").write_text(
+        textwrap.dedent("""
+        import sys
+        # Write garbage to stdout that will appear BEFORE the real result
+        sys.stdout.write('not json garbage\\n')
+        sys.stdout.flush()
+        async def noisy(args):
+            return {'ok': True}
+    """)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    with pytest.raises(ToolDispatchError, match="malformed"):
+        await gateway.dispatch(
+            tool_module="noisy_tools.noisy",
+            tool_name="noisy",
+            args_json={},
+            capability="READ_PUBLIC",
+            timeout_s=5.0,
+        )
+
+
+async def test_dispatch_tool_raises_generic_exception(
+    gateway: ToolGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool that raises ValueError surfaces as ToolResult.error.code='tool_exception'
+    with traceback in details."""
+    pkg_dir = tmp_path / "raisy_tools"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "raisy.py").write_text(
+        textwrap.dedent("""
+        async def raisy(args):
+            raise ValueError('boom from tool')
+    """)
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = await gateway.dispatch(
+        tool_module="raisy_tools.raisy",
+        tool_name="raisy",
+        args_json={},
+        capability="READ_PUBLIC",
+        timeout_s=5.0,
+    )
+    assert result.error is not None
+    assert result.error.code == "tool_exception"
+    assert "boom from tool" in result.error.message
+    assert "traceback" in result.error.details

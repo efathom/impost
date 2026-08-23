@@ -1,0 +1,87 @@
+# Example impost.yaml — operator-supplied agent + LLM provider + tool config.
+#
+# Used by impost.worker.AgentRegistry.from_yaml +
+# impost.llm.LLMProviderRegistry.from_yaml at worker startup.
+#
+# Each section is independent; an empty section (or missing key) is fine
+# during early development.
+
+# LLM providers — factories that return ILLMProvider instances.
+# impost calls each factory once per agent run.
+llm_providers:
+  - name: anthropic-sonnet
+    # Factory dotted path: "module.path:callable". The callable takes
+    # no arguments and returns an instance satisfying impost.llm.ILLMProvider.
+    # voussoir bridge users typically point at voussoir.llm.anthropic:AnthropicLLMProvider
+    # which reads ANTHROPIC_API_KEY from the environment.
+    factory: "voussoir.llm.anthropic:AnthropicLLMProvider"
+
+  - name: anthropic-opus
+    # Operator-defined factories let you pin a model + parameters:
+    factory: "my_pkg.llm:make_opus_provider"
+
+# Agents — operator-supplied agent factories that receive a Container
+# argument and return a fresh voussoir.Agent (or other framework Agent)
+# built against it.
+agents:
+  - id: "agent-research-v1"
+    name: "research"
+    entry_point: "my_pkg.agents:make_research_agent"
+    version: "v1"
+    llm_provider: "anthropic-sonnet"     # references llm_providers[].name above
+
+  - id: "agent-planner-v1"
+    name: "planner"
+    entry_point: "my_pkg.agents:make_planner_agent"
+    version: "v1"
+    llm_provider: "anthropic-opus"
+    config_path: "config/planner.yaml"   # optional operator-specific config path
+
+# Tools — declarative registration of subprocess tool dispatch paths.
+# Loaded by impost.tools.ToolRegistry.from_yaml at worker startup into the
+# same ToolRegistry the bridge exposes on the runtime container. Each entry
+# names the module + attribute the tool subprocess imports; ``cacheable``
+# (default true) opts a tool out of the ``tool_invocations`` idempotency cache.
+# Tools can still be registered programmatically via container.resolve(ToolRegistry).
+tools:
+  - name: "search_docs"
+    module: "my_pkg.tools"
+    attr: "search_docs"
+
+  - name: "now"
+    module: "my_pkg.tools"
+    attr: "now_utc"
+    cacheable: false
+
+# Tool sandbox — environment isolation for the subprocess gateway.
+# Omit the section (or leave it empty) for the default blocklist behaviour:
+# the tool subprocess receives the worker's environment minus any key starting
+# with an ``env_deny_prefixes`` prefix (``IMPOST_SECRET_`` by default).
+#
+# Set ``env_allowlist`` to switch to allowlist mode: only the listed keys are
+# passed through (deny prefixes still win). This is the production posture —
+# every credential a tool can see is an explicit, reviewable decision.
+# tool_sandbox:
+#   env_allowlist: [PATH, HOME, LANG, TMPDIR]
+#   env_deny_prefixes: [IMPOST_SECRET_]
+
+# Policy engine (impost 4.4). Omit the section entirely to keep impost's
+# pre-4.4 behaviour: thread ownership is enforced, nothing else is.
+#
+# Policies themselves live in the database, not here — manage them with
+# `impost admin policy`. This section only selects the engine and the
+# closed/open-world default.
+#
+# default_effect: allow  -> policy is a pure restriction layer; an empty
+#                           policy set changes nothing, and you add `forbid`
+#                           rules incrementally.
+# default_effect: deny   -> closed world; nothing is permitted unless a
+#                           `permit` rule matches. Run
+#                           `impost admin policy bootstrap` first, or you will
+#                           deny your own control plane.
+#
+# policy:
+#   enabled: true
+#   engine: impost-rules
+#   default_effect: allow
+#   refresh_interval_s: 60

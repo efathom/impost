@@ -1,0 +1,70 @@
+"""Tool subprocess entry point — imports the registered callable, runs it, writes result.
+
+Invoked as: python -m impost.tools.subprocess_main < request.json > result.json
+
+Contract: the registered (module, attr) must point at a bare async callable
+that accepts a single dict argument and returns either a Pydantic BaseModel,
+a dict, or any object (repr fallback). impost itself does no framework-specific
+unwrapping — wrapping decorated framework tools (voussoir, CrewAI, LangChain)
+into this shape is the caller's responsibility, typically via a framework-specific
+adapter that registers raw fns with impost.tools.ToolRegistry.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import sys
+import traceback
+
+from impost.tools.wire import DispatchRequest, DispatchResponse
+from impost.wire.tools import ToolError, ToolResult
+
+
+async def _run() -> int:
+    raw = sys.stdin.read()
+    try:
+        request = DispatchRequest.model_validate_json(raw)
+    except Exception as exc:
+        result = ToolResult(error=ToolError(code="malformed_request", message=str(exc)))
+        sys.stdout.write(DispatchResponse(result=result.model_dump()).model_dump_json())
+        return 2
+
+    try:
+        module = importlib.import_module(request.tool_module)
+        callable_ = getattr(module, request.tool_name)
+        outcome = await asyncio.wait_for(callable_(request.args_json), timeout=request.timeout_s)
+        if hasattr(outcome, "model_dump"):
+            value = outcome.model_dump()
+        elif isinstance(outcome, dict):
+            value = outcome
+        else:
+            value = {"_repr": repr(outcome)}
+        result = ToolResult(value=value)
+    except TimeoutError:
+        result = ToolResult(
+            error=ToolError(
+                code="timeout",
+                message=f"tool exceeded {request.timeout_s}s",
+                details={"timeout_s": request.timeout_s},
+            )
+        )
+    except Exception as exc:
+        result = ToolResult(
+            error=ToolError(
+                code="tool_exception",
+                message=str(exc),
+                details={"traceback": traceback.format_exc()},
+            )
+        )
+
+    sys.stdout.write(DispatchResponse(result=result.model_dump()).model_dump_json())
+    return 0
+
+
+def main() -> None:
+    sys.exit(asyncio.run(_run()))
+
+
+if __name__ == "__main__":
+    main()
