@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # voussoir and ctxforge are sibling repos, not on PyPI (PyPI only has an
+      # old voussoir 0.5.x and an unrelated ctxforge). pyproject.toml's
+      # [tool.uv.sources] points at them via `../voussoir` / `../ctxforge`, so
+      # clone them as siblings for `uv sync`. (git clone rather than
+      # actions/checkout: checkout's `path` can't escape the workspace dir.)
+      - name: Clone voussoir
+        run: git clone --depth 1 https://github.com/efathom/voussoir.git ../voussoir
+      - name: Clone ctxforge
+        run: git clone --depth 1 https://github.com/efathom/ctxforge.git ../ctxforge
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: uv sync --extra dev --extra voussoir
+
+      - name: Lint
+        run: |
+          uv run ruff check src/impost tests
+          uv run ruff format --check src/impost tests
+
+      - name: Type check
+        run: uv run mypy src/impost
+
+      # The fast gate: unit tests excluding e2e and postgres (those tiers need
+      # Docker and the voussoir sibling suite; run them via the Makefile).
+      - name: Unit tests
+        env:
+          # test_voussoir_agent_satisfies_protocol builds a voussoir
+          # default_container(), which requires an LLM API key to construct.
+          # A dummy value suffices — the test only checks isinstance.
+          OPENROUTER_API_KEY: dummy
+        run: uv run pytest -m "not e2e and not postgres" --cov=impost --cov-report=term-missing

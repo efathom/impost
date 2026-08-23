@@ -35,6 +35,13 @@ dependencies = [
   "anyio>=4.0",
 ]
 
+[tool.uv.sources]
+# voussoir and ctxforge are sibling repos, not on PyPI (PyPI only has an old
+# voussoir 0.5.x and an unrelated ctxforge). Point uv at the local checkouts
+# so `uv sync` resolves impost's `voussoir` extra against them.
+voussoir = { path = "../voussoir", editable = true }
+ctxforge = { path = "../ctxforge", editable = true }
+
 [project.optional-dependencies]
 voussoir = ["voussoir>=1.1.0"]
 # voussoir-e2e: extras needed for the F2 e2e to collect voussoir's full
@@ -48,13 +55,13 @@ voussoir-e2e = [
 ]
 postgres = ["psycopg[binary]>=3.1"]
 dev = [
-  "pytest>=8.1",
-  "pytest-asyncio>=0.23",
-  "pytest-cov>=4.1",
-  "hypothesis>=6.100",
-  "testcontainers[postgres]>=4.0",
-  "ruff>=0.4",
-  "mypy>=1.10",
+  "pytest>=9.1.1,<10",
+  "pytest-asyncio>=1.4.0,<2",
+  "pytest-cov>=7.1.0,<8",
+  "hypothesis>=6.165,<7",
+  "testcontainers[postgres]>=4.0,<5",
+  "ruff>=0.16,<1",
+  "mypy>=2.0,<3",
   "types-PyYAML>=6.0",
   # F7 -- OpenAI Assistants v2 SDK compat e2e test driver. Only the
   # compat e2e imports openai; everything else uses httpx directly.
