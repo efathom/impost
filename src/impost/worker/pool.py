@@ -90,7 +90,7 @@ async def run_one_worker(*, dsn: str, registry_path: Path) -> None:
         if policy_config.enabled
         else None
     )
-    gateway = ToolGateway(sandbox=sandbox, policy=policy_engine)
+    gateway = ToolGateway(sandbox=sandbox, policy=policy_engine, policies=sandbox.policies)
     tool_registry = ToolRegistry.from_yaml(registry_path)
     _LOG.info("tools_loaded", tools=tool_registry.names())
     _warn_if_sandbox_is_permissive(sandbox)

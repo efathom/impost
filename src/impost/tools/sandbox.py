@@ -8,16 +8,24 @@ seccomp, gVisor, Firecracker — is a v2 concern and Linux-specific).
 Two operating modes, selected by whether ``env_allowlist`` is set:
 
 * **Blocklist (default)** — the current behaviour: everything in the parent
-  environment is passed through *except* keys matching any deny prefix
-  (``IMPOST_SECRET_*`` by default). Safe for development but weak: any secret
-  that doesn't happen to match a deny prefix (``AWS_SECRET_ACCESS_KEY``,
-  ``DATABASE_URL``, ``OPENAI_API_KEY``, …) flows into the tool subprocess.
+  environment is passed through *except* secret-like keys: deny prefixes
+  (``IMPOST_SECRET_*``, ``AWS_*``), deny suffixes (``*_KEY``, ``*_SECRET``,
+  ``*_TOKEN``, ``*_PASSWORD``), and deny exact names (``DATABASE_URL``).
+  Catches the common exfiltration vectors (``AWS_SECRET_ACCESS_KEY``,
+  ``OPENAI_API_KEY``, ``DATABASE_URL``, …) without operator configuration.
 
 * **Allowlist** — only keys explicitly listed in ``env_allowlist`` are passed
-  (deny prefixes still win). This is the production posture: a tool can only
+  (deny rules still win). This is the production posture: a tool can only
   read the variables the operator whitelists. Tools that need a credential
   (e.g. ``ANTHROPIC_API_KEY``) must have it listed explicitly, so adding a new
   tool is an explicit, reviewable decision rather than an ambient leak.
+  Operators must also list runtime essentials (``PATH``, ``PYTHONPATH``) or
+  the subprocess cannot start its interpreter or import the tool module.
+
+Per-tool policies: ``policies`` maps a dispatch tool name to its own
+``ToolSandboxPolicy``; the gateway uses it instead of the global policy.
+Unlisted tools fall back to the global one.
+
 
 The default ``env_deny_prefixes`` is deliberately narrow (``IMPOST_SECRET_``)
 so the blocklist default stays byte-for-byte compatible with prior releases.
@@ -32,7 +40,9 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-DEFAULT_DENY_PREFIXES: tuple[str, ...] = ("IMPOST_SECRET_",)
+DEFAULT_DENY_PREFIXES: tuple[str, ...] = ("IMPOST_SECRET_", "AWS_")
+DEFAULT_DENY_SUFFIXES: tuple[str, ...] = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
+DEFAULT_DENY_EXACT: frozenset[str] = frozenset({"DATABASE_URL"})
 
 
 class ToolSandboxPolicy(BaseModel):
@@ -53,6 +63,18 @@ class ToolSandboxPolicy(BaseModel):
         default=DEFAULT_DENY_PREFIXES,
         description="Keys beginning with any of these prefixes are always stripped.",
     )
+    env_deny_suffixes: tuple[str, ...] = Field(
+        default=DEFAULT_DENY_SUFFIXES,
+        description="Keys ending with any of these suffixes are always stripped.",
+    )
+    env_deny_exact: frozenset[str] = Field(
+        default=DEFAULT_DENY_EXACT,
+        description="These exact keys are always stripped.",
+    )
+    policies: dict[str, ToolSandboxPolicy] = Field(
+        default_factory=dict,
+        description="Per-tool overrides keyed by dispatch tool name.",
+    )
 
     def apply(self, environ: Mapping[str, str]) -> dict[str, str]:
         """Return the filtered environment for a tool subprocess."""
@@ -60,17 +82,26 @@ class ToolSandboxPolicy(BaseModel):
 
 
 def apply_env_policy(environ: Mapping[str, str], policy: ToolSandboxPolicy) -> dict[str, str]:
-    """Filter ``environ`` according to ``policy`` (blocklist or allowlist mode)."""
-    deny = policy.env_deny_prefixes
+    """Filter ``environ`` according to ``policy`` (blocklist or allowlist mode).
+
+    Deny rules (prefixes, suffixes, exact names) always win, in both modes.
+    """
+    prefixes = policy.env_deny_prefixes
+    suffixes = policy.env_deny_suffixes
+    exact = policy.env_deny_exact
 
     def _denied(key: str) -> bool:
-        return any(key.startswith(prefix) for prefix in deny)
+        return (
+            key in exact
+            or any(key.startswith(prefix) for prefix in prefixes)
+            or any(key.endswith(suffix) for suffix in suffixes)
+        )
 
     if policy.env_allowlist is None:
-        # Blocklist mode: pass everything except the deny prefixes.
+        # Blocklist mode: pass everything except denied keys.
         return {k: v for k, v in environ.items() if not _denied(k)}
 
-    # Allowlist mode: only explicitly-listed keys, minus deny prefixes.
+    # Allowlist mode: only explicitly-listed keys, minus denied keys.
     allow = policy.env_allowlist
     return {k: v for k, v in environ.items() if k in allow and not _denied(k)}
 
@@ -92,7 +123,9 @@ def load_sandbox_policy(path: Path) -> ToolSandboxPolicy:
 
 
 __all__ = [
+    "DEFAULT_DENY_EXACT",
     "DEFAULT_DENY_PREFIXES",
+    "DEFAULT_DENY_SUFFIXES",
     "ToolSandboxPolicy",
     "apply_env_policy",
     "load_sandbox_policy",

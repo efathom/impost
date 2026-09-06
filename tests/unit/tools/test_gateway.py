@@ -353,3 +353,73 @@ async def test_no_policy_or_principal_is_backward_compatible(
         capability="READ_PUBLIC",
     )
     assert result.value == {"ok": True}
+
+
+async def test_per_tool_policy_restricts_child_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P1-02: per-tool allowlist hides secrets the global policy would pass."""
+    import textwrap
+
+    from impost.tools.sandbox import ToolSandboxPolicy
+
+    pkg_dir = tmp_path / "fake_tools4"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "envkeys.py").write_text(
+        textwrap.dedent("""
+        import os
+        async def envkeys(args):
+            return {"keys": sorted(os.environ)}
+    """)
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_TEST_SECRET_KEY", "s3cr3t")
+    monkeypatch.setenv("KEYSTONE_TEST_PLAIN", "visible")
+    # PYTHONPATH must be listed or the child cannot import the tool module.
+    gateway = ToolGateway(
+        default_timeout_s=10.0,
+        policies={
+            "envkeys": ToolSandboxPolicy(env_allowlist=frozenset({"PATH", "PYTHONPATH"})),
+        },
+    )
+    result = await gateway.dispatch(
+        tool_module="fake_tools4.envkeys",
+        tool_name="envkeys",
+        args_json={},
+        capability="READ_PUBLIC",
+        timeout_s=10.0,
+    )
+    keys = result.value["keys"]
+    assert "PATH" in keys
+    assert "KEYSTONE_TEST_SECRET_KEY" not in keys
+    assert "KEYSTONE_TEST_PLAIN" not in keys
+
+
+async def test_default_policy_strips_secrets_in_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P1-02: default blocklist keeps *_KEY out of the real child env."""
+    import textwrap
+
+    pkg_dir = tmp_path / "fake_tools5"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "envkeys.py").write_text(
+        textwrap.dedent("""
+        import os
+        async def envkeys(args):
+            return {"keys": sorted(os.environ)}
+    """)
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_TEST_SECRET_KEY", "s3cr3t")
+    gateway = ToolGateway(default_timeout_s=10.0)
+    result = await gateway.dispatch(
+        tool_module="fake_tools5.envkeys",
+        tool_name="envkeys",
+        args_json={},
+        capability="READ_PUBLIC",
+        timeout_s=10.0,
+    )
+    assert "KEYSTONE_TEST_SECRET_KEY" not in result.value["keys"]

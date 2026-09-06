@@ -35,10 +35,14 @@ class ToolGateway:
         default_timeout_s: float = DEFAULT_TIMEOUT_S,
         sandbox: ToolSandboxPolicy | None = None,
         policy: IPolicyEngine | None = None,
+        policies: dict[str, ToolSandboxPolicy] | None = None,
     ) -> None:
         self._python_exe = python_exe or sys.executable
         self._default_timeout_s = default_timeout_s
         self._sandbox = sandbox or ToolSandboxPolicy()
+        # Per-tool sandbox overrides, keyed by dispatch tool name; unlisted
+        # tools fall back to the global sandbox policy.
+        self._policies = policies or {}
         # P1-01 enforcement hook. None = no gate (pre-4.4 behaviour); the
         # worker wires the configured engine. Evaluation needs a principal,
         # so dispatches without one proceed un-gated (backward compatible).
@@ -84,6 +88,7 @@ class ToolGateway:
             capability=capability,
             timeout_s=timeout_s or self._default_timeout_s,
         )
+        sandbox = self._policies.get(tool_name, self._sandbox)
         with otel_span("impost.tool.subprocess", tool=tool_name, module=tool_module):
             proc = await asyncio.create_subprocess_exec(
                 self._python_exe,
@@ -92,7 +97,7 @@ class ToolGateway:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=self._sandbox.apply(os.environ),
+                env=sandbox.apply(os.environ),
             )
         try:
             stdout, stderr = await asyncio.wait_for(
