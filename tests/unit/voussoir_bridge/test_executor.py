@@ -318,3 +318,34 @@ async def test_cached_tool_without_compensator_is_untouched(sink: RuntimeSink) -
 
     saga = await sink.get_or_create_saga()
     assert await sink._storage.list_pending_compensations(saga_id=saga.id) == []
+
+
+async def test_denied_tool_raises_and_audits_policy_denied(sink):
+    """P1-01: denial short-circuits dispatch and appends a policy_denied event."""
+    from types import SimpleNamespace
+
+    from impost.auth import Principal
+    from impost.errors import PolicyDenied
+    from tests.unit.tools.test_gateway import _DenyAll
+
+    gateway = ToolGateway(policy=_DenyAll())
+    executor = _build_executor(gateway=gateway, sink=sink)
+    ctx = SimpleNamespace(principal=Principal(sub="u1"))
+    with pytest.raises(PolicyDenied):
+        await executor.invoke(_make_tool(), EchoArgs(text="hi"), ctx=ctx)
+    events = await sink._storage.read_events(run_id=sink.run_id)
+    denied = [e for e in events if e.kind == "policy_denied"]
+    assert len(denied) == 1
+    assert denied[0].payload_json["name"] == "echo"
+
+
+async def test_ctx_without_principal_proceeds_ungated(sink):
+    """Framework ctx without principal keeps pre-4.4 behaviour."""
+    gateway = MagicMock(spec=ToolGateway)
+    gateway.dispatch = AsyncMock(return_value=ToolResult(value={"echoed": "hi"}))
+
+    executor = _build_executor(gateway=gateway, sink=sink)
+    result = await executor.invoke(_make_tool(), EchoArgs(text="hi"), ctx=None)
+    assert result == {"echoed": "hi"}
+    _, kwargs = gateway.dispatch.call_args
+    assert kwargs.get("principal") is None

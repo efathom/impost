@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from impost.errors import ToolDispatchError
+from impost.errors import PolicyDenied, ToolDispatchError
 from impost.observability.metrics import (
     inc_replay_steps_short_circuited,
     record_step_duration_ms,
@@ -80,13 +80,30 @@ class RuntimeMediatedExecutor:
         # Plain strings have no .name, so the `or` falls through to the value itself.
         capability = getattr(getattr(tool, "capability", None), "name", None) or "READ_PUBLIC"
         started = time.monotonic()
+        # Principal rides the framework ctx (voussoir ToolContext.principal);
+        # getattr keeps this executor framework-agnostic. None = un-gated
+        # (gateway backward compat) — the worker always sets one in prod.
+        principal = getattr(ctx, "principal", None)
         with otel_span("impost.tool.invoke", tool=tool.name):
-            result: ToolResult = await self._gateway.dispatch(
-                tool_module=spec.module,
-                tool_name=spec.attr,
-                args_json=args_dict,
-                capability=capability,
-            )
+            try:
+                result: ToolResult = await self._gateway.dispatch(
+                    tool_module=spec.module,
+                    tool_name=spec.attr,
+                    args_json=args_dict,
+                    capability=capability,
+                    principal=principal,
+                    run_id=self._sink.run_id,
+                )
+            except PolicyDenied as denied:
+                await self._sink.append_event(
+                    kind="policy_denied",
+                    payload={
+                        "name": tool.name,
+                        "policy_id": denied.details.get("policy_id"),
+                        "reason": denied.details.get("reason"),
+                    },
+                )
+                raise
         record_step_duration_ms((time.monotonic() - started) * 1000)
 
         if result.error is not None:

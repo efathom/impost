@@ -28,6 +28,7 @@ EventKind = Literal[
     "worker_claimed",
     "worker_released",
     "run_failed",
+    "policy_denied",
     # voussoir telemetry kind (forwarded by RuntimeMediatedTelemetrySink)
     # Note: `record_step` is a no-op — middleware.after_step emits the
     # equivalent data as `checkpoint`; emitting both would double up.

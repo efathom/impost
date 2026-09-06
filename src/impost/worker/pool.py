@@ -13,6 +13,8 @@ import structlog
 from impost.coordinator.lease import run_reaper_when_leader
 from impost.llm.registry import LLMProviderRegistry
 from impost.logging_setup import configure_logging
+from impost.policy.config import load_policy_config
+from impost.policy.registry import build_engine
 from impost.storage.factory import build_storage
 from impost.storage.protocol import IStorage
 from impost.tools.gateway import ToolGateway
@@ -82,7 +84,13 @@ async def run_one_worker(*, dsn: str, registry_path: Path) -> None:
         path=str(registry_path),
     )
     sandbox = load_sandbox_policy(registry_path)
-    gateway = ToolGateway(sandbox=sandbox)
+    policy_config = load_policy_config(registry_path)
+    policy_engine = (
+        build_engine(policy_config.engine, default_effect=policy_config.default_effect)
+        if policy_config.enabled
+        else None
+    )
+    gateway = ToolGateway(sandbox=sandbox, policy=policy_engine)
     tool_registry = ToolRegistry.from_yaml(registry_path)
     _LOG.info("tools_loaded", tools=tool_registry.names())
     _warn_if_sandbox_is_permissive(sandbox)

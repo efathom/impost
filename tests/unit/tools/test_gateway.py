@@ -247,3 +247,109 @@ async def test_dispatch_tool_raises_generic_exception(
     assert result.error.code == "tool_exception"
     assert "boom from tool" in result.error.message
     assert "traceback" in result.error.details
+
+
+class _DenyAll:
+    """Test engine: denies everything with a stable reason."""
+
+    name = "test-deny-all"
+
+    async def load(self, policies) -> None:
+        return None
+
+    async def evaluate(self, request):
+        from impost.policy.protocol import Decision, Effect
+
+        return Decision(effect=Effect.deny, policy_id="test", reason="test deny")
+
+
+class _AllowAll:
+    """Test engine: allows everything."""
+
+    name = "test-allow-all"
+
+    async def load(self, policies) -> None:
+        return None
+
+    async def evaluate(self, request):
+        from impost.policy.protocol import Decision, Effect
+
+        return Decision(effect=Effect.allow, policy_id="test", reason="test allow")
+
+
+def _principal():
+    from impost.auth import Principal
+
+    return Principal(sub="u1")
+
+
+async def test_deny_blocks_before_spawn():
+    """Denial must raise PolicyDenied without spawning (bogus module proves it)."""
+    from impost.errors import PolicyDenied
+
+    gateway = ToolGateway(default_timeout_s=10.0, policy=_DenyAll())
+    with pytest.raises(PolicyDenied) as excinfo:
+        await gateway.dispatch(
+            tool_module="no.such.module",
+            tool_name="evil",
+            args_json={},
+            capability="WRITE_PRIVATE",
+            principal=_principal(),
+            run_id="r1",
+        )
+    assert excinfo.value.details["tool"] == "evil"
+    assert excinfo.value.details["policy_id"] == "test"
+
+
+async def test_allow_proceeds_to_subprocess(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Allow verdict runs the real subprocess round-trip."""
+    import textwrap
+
+    pkg_dir = tmp_path / "fake_tools2"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "echo.py").write_text(
+        textwrap.dedent("""
+        async def echo(args):
+            return {"ok": True}
+    """)
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    gateway = ToolGateway(default_timeout_s=10.0, policy=_AllowAll())
+    result = await gateway.dispatch(
+        tool_module="fake_tools2.echo",
+        tool_name="echo",
+        args_json={},
+        capability="READ_PUBLIC",
+        principal=_principal(),
+        run_id="r1",
+    )
+    assert result.value == {"ok": True}
+
+
+async def test_no_policy_or_principal_is_backward_compatible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Pre-4.4 call shape (no principal) proceeds un-gated."""
+    import textwrap
+
+    pkg_dir = tmp_path / "fake_tools3"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    (pkg_dir / "echo.py").write_text(
+        textwrap.dedent("""
+        async def echo(args):
+            return {"ok": True}
+    """)
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    gateway = ToolGateway(default_timeout_s=10.0, policy=_DenyAll())
+    result = await gateway.dispatch(
+        tool_module="fake_tools3.echo",
+        tool_name="echo",
+        args_json={},
+        capability="READ_PUBLIC",
+    )
+    assert result.value == {"ok": True}

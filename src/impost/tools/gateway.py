@@ -9,8 +9,10 @@ from typing import Any
 
 import structlog
 
-from impost.errors import ToolDispatchError
+from impost.auth.protocol import Principal
+from impost.errors import PolicyDenied, ToolDispatchError
 from impost.observability.otel import otel_span
+from impost.policy.protocol import Effect, IPolicyEngine, PolicyRequest
 from impost.tools.sandbox import ToolSandboxPolicy
 from impost.tools.wire import DispatchRequest, DispatchResponse
 from impost.wire.tools import ToolResult
@@ -32,10 +34,15 @@ class ToolGateway:
         python_exe: str | None = None,
         default_timeout_s: float = DEFAULT_TIMEOUT_S,
         sandbox: ToolSandboxPolicy | None = None,
+        policy: IPolicyEngine | None = None,
     ) -> None:
         self._python_exe = python_exe or sys.executable
         self._default_timeout_s = default_timeout_s
         self._sandbox = sandbox or ToolSandboxPolicy()
+        # P1-01 enforcement hook. None = no gate (pre-4.4 behaviour); the
+        # worker wires the configured engine. Evaluation needs a principal,
+        # so dispatches without one proceed un-gated (backward compatible).
+        self._policy = policy
 
     async def dispatch(
         self,
@@ -45,7 +52,31 @@ class ToolGateway:
         args_json: dict[str, Any],
         capability: str,
         timeout_s: float | None = None,
+        principal: Principal | None = None,
+        run_id: str | None = None,
     ) -> ToolResult:
+        if self._policy is not None and principal is not None:
+            decision = await self._policy.evaluate(
+                PolicyRequest(
+                    principal=principal,
+                    action="tool:invoke",
+                    resource_type="tool",
+                    resource_id=tool_name,
+                    attributes={
+                        "tool": {"capability": capability},
+                        "run": {"id": run_id} if run_id is not None else {},
+                    },
+                )
+            )
+            if decision.effect is not Effect.allow:
+                raise PolicyDenied(
+                    f"policy denied tool:invoke for {tool_name}: {decision.reason}",
+                    details={
+                        "policy_id": decision.policy_id,
+                        "reason": decision.reason,
+                        "tool": tool_name,
+                    },
+                )
         request = DispatchRequest(
             tool_module=tool_module,
             tool_name=tool_name,

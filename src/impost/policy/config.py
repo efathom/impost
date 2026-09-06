@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from impost.errors import PolicyConfigError
 from impost.policy.protocol import Effect
-from impost.policy.registry import ENGINE_NAMES
+from impost.policy.registry import is_known_engine, known_engine_names
 
 
 class PolicyConfig(BaseModel):
@@ -32,9 +32,9 @@ class PolicyConfig(BaseModel):
     def _coherent(self) -> PolicyConfig:
         if self.default_effect is Effect.mask:
             raise ValueError("default_effect cannot be 'mask' (reserved, see D2)")
-        if self.engine not in ENGINE_NAMES:
+        if not is_known_engine(self.engine):
             raise ValueError(
-                f"unknown policy engine {self.engine!r}; expected one of {sorted(ENGINE_NAMES)}"
+                f"unknown policy engine {self.engine!r}; expected one of {known_engine_names()}"
             )
         if self.enabled and self.engine == "none":
             raise ValueError("policy.enabled is true but engine is 'none'; name a real engine")

@@ -28,6 +28,16 @@ def register_policy_engine(name: str, factory: Callable[[Effect], IPolicyEngine]
     _CUSTOM_ENGINES[name] = factory
 
 
+def is_known_engine(name: str) -> bool:
+    """Builtin or plugin-registered engine name (for config validation)."""
+    return name in ENGINE_NAMES or name in _CUSTOM_ENGINES
+
+
+def known_engine_names() -> list[str]:
+    """All engine names valid in config (builtins + plugins)."""
+    return sorted(ENGINE_NAMES | frozenset(_CUSTOM_ENGINES))
+
+
 def build_engine(name: str, *, default_effect: Effect) -> IPolicyEngine:
     """Construct the named engine.
 
@@ -40,8 +50,15 @@ def build_engine(name: str, *, default_effect: Effect) -> IPolicyEngine:
         return NullPolicyEngine()
     if name == "impost-rules":
         return RulesEngine(default_effect=default_effect)
-    known = sorted(ENGINE_NAMES | frozenset(_CUSTOM_ENGINES))
-    raise PolicyConfigError(f"unknown policy engine {name!r}; expected one of {known}")
+    raise PolicyConfigError(
+        f"unknown policy engine {name!r}; expected one of {known_engine_names()}"
+    )
 
 
-__all__ = ["ENGINE_NAMES", "build_engine", "register_policy_engine"]
+__all__ = [
+    "ENGINE_NAMES",
+    "build_engine",
+    "is_known_engine",
+    "known_engine_names",
+    "register_policy_engine",
+]
