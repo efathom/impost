@@ -68,3 +68,26 @@ def test_error_names_the_accepted_forms() -> None:
     assert "postgresql://" in message
     assert "sqlite://" in message
     assert "postgres:/typo/db" in message
+
+
+def test_register_storage_scheme_plugin() -> None:
+    """Out-of-tree backends plug in by DSN prefix without editing the factory."""
+    from impost.storage.factory import build_storage, register_storage_scheme
+    from impost.storage.protocol import IStorage
+    from impost.storage import factory as _factory
+
+    class _Mem(IStorage):
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+
+    register_storage_scheme("mem://", _Mem)
+    try:
+        store = build_storage("mem://test")
+        assert isinstance(store, IStorage)
+        assert store.dsn == "mem://test"  # type: ignore[attr-defined]
+        # builtins unaffected
+        from impost.storage.sqlite import SQLiteStorage
+
+        assert isinstance(build_storage("impost.db"), SQLiteStorage)
+    finally:
+        del _factory._CUSTOM_SCHEMES["mem://"]

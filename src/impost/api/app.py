@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.responses import JSONResponse
 
 from impost.api.auth import init_auth
@@ -36,6 +36,7 @@ def create_app(
     strict_auth: bool = False,
     assistants_compat_default_agent_id: str | None = None,
     rate_limit: RateLimitConfig | None = None,
+    extra_routers: Sequence[APIRouter] | None = None,
 ) -> FastAPI:
     """Build a FastAPI app with lifespan-managed storage + auth wiring.
 
@@ -91,6 +92,11 @@ def create_app(
     app.include_router(runs.thread_runs_router)
     app.include_router(runs.runs_router)
     app.include_router(events.router)
+
+    # Plugin routers (P0-ext): mounted after builtins so core paths keep
+    # precedence on collision. Prefer distinct prefixes in plugin routers.
+    for router in extra_routers or ():
+        app.include_router(router)
 
     # OpenAI Assistants v2 compat shim (impost F7). Opt-in: only mounted
     # when a default agent id is provided so existing tests + deployments

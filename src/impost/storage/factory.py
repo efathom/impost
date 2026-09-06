@@ -11,6 +11,7 @@ for unusual DSNs.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from impost.storage.postgres import PostgresStorage
 from impost.storage.protocol import IStorage
@@ -18,6 +19,17 @@ from impost.storage.sqlite import SQLiteStorage
 
 POSTGRES_PREFIXES = ("postgres://", "postgresql://", "postgresql+")
 SQLITE_PREFIXES = ("sqlite://", "sqlite+")
+
+# Out-of-tree backends: DSN prefix -> factory(dsn) -> IStorage (P0-ext).
+# Checked before builtins so plugins can add schemes without editing this file.
+_CUSTOM_SCHEMES: dict[str, Callable[[str], IStorage]] = {}
+
+
+def register_storage_scheme(
+    prefix: str, factory: Callable[[str], IStorage]
+) -> None:
+    """Register a storage backend for DSNs starting with *prefix*."""
+    _CUSTOM_SCHEMES[prefix] = factory
 
 # A URL scheme per RFC 3986, minus single-letter schemes so a Windows drive
 # path (``C:\impost.db``) is still read as a path rather than a bad scheme.
@@ -45,6 +57,9 @@ def build_storage(dsn: str) -> IStorage:
     Caller is responsible for ``await storage.initialize()`` (open pool /
     set up sqlite pragmas) and ``await storage.close()`` on shutdown.
     """
+    for prefix, factory in _CUSTOM_SCHEMES.items():
+        if dsn.startswith(prefix):
+            return factory(dsn)
     if dsn.startswith(POSTGRES_PREFIXES):
         return PostgresStorage(dsn)
     if dsn.startswith(SQLITE_PREFIXES) or dsn == ":memory:":
@@ -63,4 +78,9 @@ def build_storage(dsn: str) -> IStorage:
     )
 
 
-__all__ = ["POSTGRES_PREFIXES", "SQLITE_PREFIXES", "build_storage"]
+__all__ = [
+    "POSTGRES_PREFIXES",
+    "SQLITE_PREFIXES",
+    "build_storage",
+    "register_storage_scheme",
+]

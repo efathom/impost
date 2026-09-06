@@ -52,3 +52,32 @@ def test_policy_denied_is_an_impost_error() -> None:
     exc = PolicyDenied("nope", details={"policy_id": "f1"})
     assert isinstance(exc, ImpostError)
     assert exc.details["policy_id"] == "f1"
+
+
+async def test_register_policy_engine_plugin() -> None:
+    from impost.policy import register_policy_engine
+    from impost.policy.protocol import Decision
+
+    class _Deny:
+        name = "deny-all"
+
+        async def load(self, policies) -> None:
+            return None
+
+        async def evaluate(self, request) -> Decision:
+            return Decision(
+                effect=Effect.deny, policy_id="test", reason="plugin deny"
+            )
+
+    register_policy_engine("test-deny-all", lambda _effect: _Deny())
+    try:
+        engine = build_engine("test-deny-all", default_effect=Effect.allow)
+        assert isinstance(engine, IPolicyEngine)
+        decision = await engine.evaluate(_req())
+        assert decision.effect is Effect.deny
+        # builtins still work alongside plugins
+        assert build_engine("none", default_effect=Effect.allow).name == "none"
+    finally:
+        from impost.policy import registry as _reg
+
+        del _reg._CUSTOM_ENGINES["test-deny-all"]

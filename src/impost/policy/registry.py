@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from impost.errors import PolicyConfigError
 from impost.policy.null import NullPolicyEngine
 from impost.policy.protocol import Effect, IPolicyEngine
@@ -12,6 +14,21 @@ from impost.policy.rules import RulesEngine
 # impost.yaml fails at boot rather than silently disabling authorization.
 ENGINE_NAMES: frozenset[str] = frozenset({"none", "impost-rules"})
 
+# Out-of-tree engines: name -> factory(default_effect) -> IPolicyEngine.
+# Checked before builtins so plugins can also shadow a builtin name in tests.
+_CUSTOM_ENGINES: dict[str, Callable[[Effect], IPolicyEngine]] = {}
+
+
+def register_policy_engine(
+    name: str, factory: Callable[[Effect], IPolicyEngine]
+) -> None:
+    """Register a policy engine factory (P0-ext extensibility).
+
+    Re-registering a name replaces the previous factory — last write wins so
+    tests can shadow without a global reset API.
+    """
+    _CUSTOM_ENGINES[name] = factory
+
 
 def build_engine(name: str, *, default_effect: Effect) -> IPolicyEngine:
     """Construct the named engine.
@@ -19,13 +36,16 @@ def build_engine(name: str, *, default_effect: Effect) -> IPolicyEngine:
     ``default_effect`` is ignored by engines that do not have a closed-world
     mode (``none``); it is passed uniformly so the caller need not branch.
     """
+    if name in _CUSTOM_ENGINES:
+        return _CUSTOM_ENGINES[name](default_effect)
     if name == "none":
         return NullPolicyEngine()
     if name == "impost-rules":
         return RulesEngine(default_effect=default_effect)
+    known = sorted(ENGINE_NAMES | frozenset(_CUSTOM_ENGINES))
     raise PolicyConfigError(
-        f"unknown policy engine {name!r}; expected one of {sorted(ENGINE_NAMES)}"
+        f"unknown policy engine {name!r}; expected one of {known}"
     )
 
 
-__all__ = ["ENGINE_NAMES", "build_engine"]
+__all__ = ["ENGINE_NAMES", "build_engine", "register_policy_engine"]

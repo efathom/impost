@@ -15,7 +15,7 @@ from impost.policy.protocol import (
     validate_action,
     validate_resource_type,
 )
-from impost.policy.registry import ENGINE_NAMES, build_engine
+from impost.policy.registry import ENGINE_NAMES, build_engine, register_policy_engine
 from impost.policy.rules import RulesEngine
 
 __all__ = [
@@ -31,6 +31,7 @@ __all__ = [
     "RulesEngine",
     "ENGINE_NAMES",
     "build_engine",
+    "register_policy_engine",
     "validate_action",
     "validate_resource_type",
 ]

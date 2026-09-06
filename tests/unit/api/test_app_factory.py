@@ -74,3 +74,23 @@ async def test_lifespan_initializes_storage(sqlite_dsn: str) -> None:
         # Sanity: storage is usable
         agents = await storage.list_agents()
         assert agents == []
+
+
+async def test_extra_routers_mounted_after_builtins(sqlite_dsn: str) -> None:
+    """Plugin routers mount via create_app(extra_routers=...) (P0-ext)."""
+    from fastapi import APIRouter
+
+    router = APIRouter()
+
+    @router.get("/x-plugin-ping")
+    async def _ping() -> dict[str, str]:
+        return {"status": "plugin-ok"}
+
+    app = create_app(dsn=sqlite_dsn, extra_routers=[router])
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://t") as client:
+        resp = await client.get("/x-plugin-ping")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "plugin-ok"}
+        # builtins keep precedence and still serve
+        assert (await client.get("/healthz")).status_code == 200
