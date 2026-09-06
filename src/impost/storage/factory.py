@@ -25,11 +25,10 @@ SQLITE_PREFIXES = ("sqlite://", "sqlite+")
 _CUSTOM_SCHEMES: dict[str, Callable[[str], IStorage]] = {}
 
 
-def register_storage_scheme(
-    prefix: str, factory: Callable[[str], IStorage]
-) -> None:
+def register_storage_scheme(prefix: str, factory: Callable[[str], IStorage]) -> None:
     """Register a storage backend for DSNs starting with *prefix*."""
     _CUSTOM_SCHEMES[prefix] = factory
+
 
 # A URL scheme per RFC 3986, minus single-letter schemes so a Windows drive
 # path (``C:\impost.db``) is still read as a path rather than a bad scheme.

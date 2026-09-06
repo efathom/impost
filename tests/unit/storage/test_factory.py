@@ -72,9 +72,9 @@ def test_error_names_the_accepted_forms() -> None:
 
 def test_register_storage_scheme_plugin() -> None:
     """Out-of-tree backends plug in by DSN prefix without editing the factory."""
+    from impost.storage import factory as _factory
     from impost.storage.factory import build_storage, register_storage_scheme
     from impost.storage.protocol import IStorage
-    from impost.storage import factory as _factory
 
     class _Mem(IStorage):
         def __init__(self, dsn: str) -> None:

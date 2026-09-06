@@ -19,9 +19,7 @@ ENGINE_NAMES: frozenset[str] = frozenset({"none", "impost-rules"})
 _CUSTOM_ENGINES: dict[str, Callable[[Effect], IPolicyEngine]] = {}
 
 
-def register_policy_engine(
-    name: str, factory: Callable[[Effect], IPolicyEngine]
-) -> None:
+def register_policy_engine(name: str, factory: Callable[[Effect], IPolicyEngine]) -> None:
     """Register a policy engine factory (P0-ext extensibility).
 
     Re-registering a name replaces the previous factory — last write wins so
@@ -43,9 +41,7 @@ def build_engine(name: str, *, default_effect: Effect) -> IPolicyEngine:
     if name == "impost-rules":
         return RulesEngine(default_effect=default_effect)
     known = sorted(ENGINE_NAMES | frozenset(_CUSTOM_ENGINES))
-    raise PolicyConfigError(
-        f"unknown policy engine {name!r}; expected one of {known}"
-    )
+    raise PolicyConfigError(f"unknown policy engine {name!r}; expected one of {known}")
 
 
 __all__ = ["ENGINE_NAMES", "build_engine", "register_policy_engine"]

@@ -65,9 +65,7 @@ async def test_register_policy_engine_plugin() -> None:
             return None
 
         async def evaluate(self, request) -> Decision:
-            return Decision(
-                effect=Effect.deny, policy_id="test", reason="plugin deny"
-            )
+            return Decision(effect=Effect.deny, policy_id="test", reason="plugin deny")
 
     register_policy_engine("test-deny-all", lambda _effect: _Deny())
     try:
