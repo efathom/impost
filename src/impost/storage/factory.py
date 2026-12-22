@@ -13,12 +13,53 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from sqlalchemy.engine import make_url
+
 from impost.storage.postgres import PostgresStorage
 from impost.storage.protocol import IStorage
 from impost.storage.sqlite import SQLiteStorage
 
 POSTGRES_PREFIXES = ("postgres://", "postgresql://", "postgresql+")
 SQLITE_PREFIXES = ("sqlite://", "sqlite+")
+
+# Fallback regex to mask `://user:password@` when SQLAlchemy's URL parser
+# rejects a malformed DSN.
+_CRED_RE = re.compile(r"(://[^:/@\s]+):([^@/\s]+)@")
+
+
+def redact_dsn(dsn: str) -> str:
+    """Return *dsn* with any embedded password replaced by ``***``.
+
+    Safe to pass to structured logs, exception messages, and CLI output.
+    """
+    try:
+        return make_url(dsn).render_as_string(hide_password=True)
+    except Exception:  # noqa: BLE001
+        return _CRED_RE.sub(r"\1:***@", dsn)
+
+
+def normalize_async_dsn(dsn: str) -> str:
+    """Normalize sync/bare DSNs to SQLAlchemy async driver URLs.
+
+    - ``postgres://...`` / ``postgresql://...`` -> ``postgresql+asyncpg://...``
+    - ``sqlite://...`` -> ``sqlite+aiosqlite://...``
+    - ``:memory:`` -> ``sqlite+aiosqlite:///:memory:``
+    - bare filesystem path -> ``sqlite+aiosqlite:///<path>``
+    - already-async URLs (e.g. ``postgresql+asyncpg://``, ``sqlite+aiosqlite://``)
+      are returned unchanged.
+    """
+    if dsn.startswith("postgres://"):
+        return "postgresql+asyncpg://" + dsn[len("postgres://") :]
+    if dsn.startswith("postgresql://"):
+        return "postgresql+asyncpg://" + dsn[len("postgresql://") :]
+    if dsn.startswith("sqlite://"):
+        return "sqlite+aiosqlite://" + dsn[len("sqlite://") :]
+    if dsn == ":memory:":
+        return "sqlite+aiosqlite:///:memory:"
+    if not _SCHEME_RE.match(dsn) and dsn.strip() != "":
+        return f"sqlite+aiosqlite:///{dsn}"
+    return dsn
+
 
 # Out-of-tree backends: DSN prefix -> factory(dsn) -> IStorage (P0-ext).
 # Checked before builtins so plugins can add schemes without editing this file.
@@ -71,7 +112,7 @@ def build_storage(dsn: str) -> IStorage:
     if not _SCHEME_RE.match(dsn) and dsn.strip() != "":
         return SQLiteStorage(dsn)
     raise ValueError(
-        f"unrecognised storage DSN {dsn!r}: expected a Postgres URL "
+        f"unrecognised storage DSN {redact_dsn(dsn)!r}: expected a Postgres URL "
         f"({', '.join(POSTGRES_PREFIXES)}), a SQLite URL "
         f"({', '.join(SQLITE_PREFIXES)}), or a filesystem path for SQLite"
     )
@@ -81,5 +122,7 @@ __all__ = [
     "POSTGRES_PREFIXES",
     "SQLITE_PREFIXES",
     "build_storage",
+    "normalize_async_dsn",
+    "redact_dsn",
     "register_storage_scheme",
 ]

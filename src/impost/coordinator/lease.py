@@ -21,7 +21,7 @@ import structlog
 from impost.coordinator.liveness import LIVENESS_SCAN_INTERVAL_S, liveness_scan_once
 from impost.logging_setup import configure_logging
 from impost.shutdown import install_shutdown
-from impost.storage.factory import build_storage
+from impost.storage.factory import build_storage, redact_dsn
 from impost.storage.protocol import IStorage
 
 _LOG = structlog.get_logger(__name__)
@@ -79,7 +79,7 @@ async def run_coordinator(*, dsn: str) -> None:
     configure_logging()
     storage = build_storage(dsn)
     await storage.initialize()
-    _LOG.info("coordinator_started", dsn=dsn)
+    _LOG.info("coordinator_started", dsn=redact_dsn(dsn))
 
     stop = asyncio.Event()
     install_shutdown(stop)

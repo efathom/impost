@@ -109,10 +109,12 @@ class Run(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("idempotency_key", name="uq_runs_idempotency_key"),
+        UniqueConstraint("thread_id", "idempotency_key", name="uq_runs_thread_idempotency_key"),
         Index("ix_runs_status_created", "status", "created_at"),
         Index("ix_runs_claimed_by_worker", "claimed_by_worker"),
         Index("ix_runs_status_heartbeat", "status", "last_heartbeat_at"),
+        Index("ix_runs_thread_status_created", "thread_id", "status", "created_at"),
+        Index("ix_runs_status_finished", "status", "finished_at"),
     )
 
 
@@ -173,6 +175,8 @@ class ToolInvocation(Base):
     args_hash: Mapped[str] = mapped_column(String, nullable=False)
     result_json: Mapped[dict[str, Any] | None] = mapped_column(JSON_PORTABLE, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_tool_invocations_run_id", "run_id"),)
 
 
 class Saga(Base):
@@ -271,3 +275,8 @@ class Worker(Base):
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
     current_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    __table_args__ = (
+        Index("ix_workers_current_run_id", "current_run_id"),
+        Index("ix_workers_status_heartbeat", "status", "last_heartbeat_at"),
+    )
