@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import AsyncGenerator, Sequence
+from typing import cast
 
 import structlog
 
@@ -20,12 +22,17 @@ _LOG = structlog.get_logger(__name__)
 
 
 class PolicyCache:
-    """Owns the compiled policy set for one process."""
+    """Owns the compiled policy set for one process.
+
+    Also satisfies :class:`IPolicyEngine` (``name``, ``load``, ``evaluate``)
+    so it can be passed directly into enforcement hooks like ``ToolGateway``.
+    """
 
     def __init__(self, *, storage: IStorage, engine: IPolicyEngine, config: PolicyConfig) -> None:
         self._storage = storage
         self._engine = engine
         self._config = config
+        self.name: str = engine.name
         self._stop = asyncio.Event()
         self._listener: asyncio.Task[None] | None = None
         self._refresher: asyncio.Task[None] | None = None
@@ -33,6 +40,11 @@ class PolicyCache:
         self.generation = 0
         self.skipped_foreign = 0
         self.last_reload_failed = False
+
+    async def load(self, policies: Sequence[PolicySource]) -> None:
+        async with self._lock:
+            await self._engine.load(policies)
+            self.generation += 1
 
     async def start(self) -> None:
         """Load the set, then watch for changes.
@@ -102,7 +114,29 @@ class PolicyCache:
             )
 
     async def evaluate(self, request: PolicyRequest) -> Decision:
-        decision = await self._engine.evaluate(request)
+        if self.generation == 0:
+            # Never silently fail open before initial policy load has completed.
+            return Decision(
+                effect=Effect.deny,
+                policy_id=None,
+                reason="policy cache not initialized; failing closed",
+            )
+        try:
+            decision = await self._engine.evaluate(request)
+        except NotImplementedError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _LOG.error(
+                "policy_evaluate_error",
+                engine=self._engine.name,
+                action=request.action,
+                error=str(exc),
+            )
+            return Decision(
+                effect=Effect.deny,
+                policy_id=None,
+                reason="policy evaluation error; failing closed",
+            )
         if decision.effect is Effect.mask:
             raise NotImplementedError(
                 f"engine {self._engine.name!r} returned the reserved 'mask' effect; "
@@ -112,17 +146,32 @@ class PolicyCache:
 
     async def _listen(self) -> None:
         """Reload on every notification. Never dies on a transient error."""
+        reconnected = False
         while not self._stop.is_set():
+            listener = cast(
+                AsyncGenerator[str, None],
+                self._storage.listen_for_policy_changes(stop=self._stop),
+            )
             try:
-                async for _signal in self._storage.listen_for_policy_changes(stop=self._stop):
+                if reconnected:
+                    # Close the reconnect blind window by refreshing immediately.
+                    with contextlib.suppress(Exception):
+                        await self.reload()
+                async for _signal in listener:
                     if self._stop.is_set():
                         break
                     with contextlib.suppress(Exception):
                         await self.reload()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
+                reconnected = True
                 _LOG.warning("policy_listener_failed", error=str(exc))
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+            finally:
+                with contextlib.suppress(BaseException):
+                    await listener.aclose()
 
     async def _refresh(self) -> None:
         """Unconditional periodic reload.

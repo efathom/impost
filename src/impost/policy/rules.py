@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from impost.policy.attributes import build_namespace, resolve_attr
 from impost.policy.operators import OPERATORS, apply_operator
@@ -32,7 +32,7 @@ class Condition(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    attr: str
+    attr: str = Field(min_length=1)
     op: str
     value: Any = None
 
@@ -42,6 +42,18 @@ class Condition(BaseModel):
         if value not in OPERATORS:
             raise ValueError(f"unknown operator {value!r}; expected one of {sorted(OPERATORS)}")
         return value
+
+    @model_validator(mode="after")
+    def _validate_value_for_op(self) -> Condition:
+        if self.op == "exists" and not isinstance(self.value, bool):
+            raise ValueError("operator 'exists' requires a boolean value (true/false)")
+        if self.op in {"in", "not_in"} and not isinstance(
+            self.value, (list, tuple, set, frozenset)
+        ):
+            raise ValueError(f"operator {self.op!r} requires a list/set value")
+        if self.op == "startswith" and not isinstance(self.value, str):
+            raise ValueError("operator 'startswith' requires a string value")
+        return self
 
 
 class ResourceMatch(BaseModel):

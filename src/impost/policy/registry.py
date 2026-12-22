@@ -22,9 +22,11 @@ _CUSTOM_ENGINES: dict[str, Callable[[Effect], IPolicyEngine]] = {}
 def register_policy_engine(name: str, factory: Callable[[Effect], IPolicyEngine]) -> None:
     """Register a policy engine factory (P0-ext extensibility).
 
-    Re-registering a name replaces the previous factory — last write wins so
-    tests can shadow without a global reset API.
+    Refuses to shadow built-in engine names (``ENGINE_NAMES``) so an imported
+    agent/tool module cannot silently replace ``impost-rules`` with a no-op.
     """
+    if name in ENGINE_NAMES:
+        raise ValueError(f"cannot shadow built-in policy engine {name!r}")
     _CUSTOM_ENGINES[name] = factory
 
 
@@ -43,13 +45,14 @@ def build_engine(name: str, *, default_effect: Effect) -> IPolicyEngine:
 
     ``default_effect`` is ignored by engines that do not have a closed-world
     mode (``none``); it is passed uniformly so the caller need not branch.
+    Built-in names always take precedence over plugin registrations.
     """
-    if name in _CUSTOM_ENGINES:
-        return _CUSTOM_ENGINES[name](default_effect)
     if name == "none":
         return NullPolicyEngine()
     if name == "impost-rules":
         return RulesEngine(default_effect=default_effect)
+    if name in _CUSTOM_ENGINES:
+        return _CUSTOM_ENGINES[name](default_effect)
     raise PolicyConfigError(
         f"unknown policy engine {name!r}; expected one of {known_engine_names()}"
     )

@@ -38,17 +38,24 @@ def build_namespace(request: PolicyRequest) -> dict[str, Any]:
     """
     namespace: dict[str, Any] = dict(request.attributes)
 
-    resource = dict(namespace.get("resource", {}))
+    raw_resource = namespace.get("resource")
+    resource: dict[str, Any] = dict(raw_resource) if isinstance(raw_resource, Mapping) else {}
     resource["type"] = request.resource_type
-    resource["id"] = request.resource_id
+    if request.resource_id is not None:
+        resource["id"] = request.resource_id
+    else:
+        resource.pop("id", None)
     namespace["resource"] = resource
 
-    namespace["principal"] = {
+    principal_ns: dict[str, Any] = {
         "sub": request.principal.sub,
-        "iss": request.principal.iss,
-        "aud": request.principal.aud,
         "claims": request.principal.claims,
     }
+    if request.principal.iss is not None:
+        principal_ns["iss"] = request.principal.iss
+    if request.principal.aud is not None:
+        principal_ns["aud"] = request.principal.aud
+    namespace["principal"] = principal_ns
     namespace["action"] = request.action
     return namespace
 

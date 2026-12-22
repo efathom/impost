@@ -7,6 +7,7 @@ upgrading without editing config is a no-op.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +27,12 @@ class PolicyConfig(BaseModel):
     enabled: bool = False
     engine: str = "none"
     default_effect: Effect = Effect.allow
-    refresh_interval_s: float = Field(default=60.0, gt=0.0)
+    refresh_interval_s: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _coherent(self) -> PolicyConfig:
+        if not math.isfinite(self.refresh_interval_s):
+            raise ValueError("refresh_interval_s must be a finite positive number")
         if self.default_effect is Effect.mask:
             raise ValueError("default_effect cannot be 'mask' (reserved, see D2)")
         if not is_known_engine(self.engine):
@@ -54,8 +57,20 @@ def load_policy_config(path: Path) -> PolicyConfig:
     surprise.
     """
     document = yaml.safe_load(path.read_text()) or {}
-    section: dict[str, Any] = dict(document.get("policy") or {})
-    if section.get("enabled") and "engine" not in section:
+    if not isinstance(document, dict):
+        raise PolicyConfigError(
+            f"invalid config document in {path}: expected mapping, got {type(document).__name__}"
+        )
+    raw_section = document.get("policy")
+    if raw_section is None:
+        section: dict[str, Any] = {}
+    elif isinstance(raw_section, dict):
+        section = dict(raw_section)
+    else:
+        raise PolicyConfigError(
+            f"invalid policy section in {path}: expected mapping, got {type(raw_section).__name__}"
+        )
+    if section.get("enabled") and not section.get("engine"):
         section["engine"] = "impost-rules"
     try:
         return PolicyConfig.model_validate(section)
