@@ -11,7 +11,7 @@ from voussoir.agent.interrupts import InterruptRequest
 from voussoir.agent.result import AgentResult, Step
 from voussoir.tools.protocol import Capability
 
-from impost.errors import WorkerShouldReleaseRun
+from impost.errors import FencingViolation, WorkerShouldReleaseRun
 from impost.voussoir_bridge.sink import RuntimeSink
 
 _MAX_INPUT_PREVIEW_BYTES = 200
@@ -121,17 +121,21 @@ class RuntimeCheckpointMiddleware:
             self._stop is not None and self._stop.is_set() and not self._exit_snapshot_written
         )
         if self._last_step_seq % _SNAPSHOT_EVERY_N_STEPS == 0 or exit_due:
+            # Anchor the persisted checkpoint to actual DB steps when present
+            # so replay ticks never push after_step_seq past recorded steps.
+            actual_steps = await self._sink.count_steps_so_far()
+            snapshot_seq = actual_steps if actual_steps > 0 else self._last_step_seq
             if exit_due:
                 self._exit_snapshot_written = True
                 _LOG.info(
                     "exit_time_snapshot",
                     run_id=self._sink.run_id,
-                    after_step_seq=self._last_step_seq,
+                    after_step_seq=snapshot_seq,
                 )
             # Returns checkpoint id on success; None means we've been reclaimed —
             # the next heartbeat will raise FencingViolation and unwind cleanly.
             await self._sink.snapshot(
-                after_step_seq=self._last_step_seq,
+                after_step_seq=snapshot_seq,
                 context_subset=_serialize_context(ctx),
             )
 
@@ -148,12 +152,18 @@ class RuntimeCheckpointMiddleware:
         return result
 
     async def on_error(self, ctx: AgentContext, exc: BaseException) -> Any:
+        if isinstance(exc, FencingViolation):
+            # Reclaimed run — do NOT emit a spurious `run_failed` event onto the
+            # live run's SSE stream.
+            return
         if isinstance(exc, InterruptRequest):
             await self._ensure_seeded()
+            actual_steps = await self._sink.count_steps_so_far()
+            actual_seq = actual_steps if actual_steps > 0 else self._last_step_seq
             # Best-effort snapshot — a failure here must not swallow the release signal.
             try:
                 await self._sink.snapshot(
-                    after_step_seq=self._last_step_seq,
+                    after_step_seq=actual_seq,
                     context_subset=_serialize_context(ctx),
                 )
             except Exception as snap_exc:
@@ -162,39 +172,42 @@ class RuntimeCheckpointMiddleware:
                     run_id=self._sink.run_id,
                     error=str(snap_exc),
                 )
-            # Same defensive wrap as the snapshot above — a storage hiccup here
-            # must not swallow the WorkerShouldReleaseRun signal, otherwise the
-            # outer execute_run handler will fail_run the run instead of
-            # preserving it in requires_action state.
-            try:
-                await self._sink.append_event(
-                    kind="requires_action",
-                    payload={"kind": exc.kind, "payload": dict(exc.payload)},
-                )
-            except Exception as evt_exc:
-                _LOG.warning(
-                    "hitl_event_append_failed",
-                    run_id=self._sink.run_id,
-                    error=str(evt_exc),
-                )
-            # Persist a durable interrupt row + transition run status. Both are
-            # best-effort: a storage hiccup must not swallow the release signal.
+            # Persist the durable Interrupt row BEFORE transitioning the run to
+            # requires_action. If create_interrupt fails, do NOT transition the
+            # run to requires_action (otherwise the run would be wedged forever
+            # with no interrupt_id to resume against).
+            interrupt_created = False
             try:
                 await self._sink.create_interrupt(kind=exc.kind, payload=dict(exc.payload))
+                interrupt_created = True
             except Exception as int_exc:
-                _LOG.warning(
+                _LOG.error(
                     "hitl_interrupt_create_failed",
                     run_id=self._sink.run_id,
                     error=str(int_exc),
                 )
-            try:
-                await self._sink.set_run_requires_action()
-            except Exception as set_exc:
-                _LOG.warning(
-                    "hitl_set_requires_action_failed",
-                    run_id=self._sink.run_id,
-                    error=str(set_exc),
-                )
+            if interrupt_created:
+                transitioned = False
+                try:
+                    transitioned = await self._sink.set_run_requires_action()
+                except Exception as set_exc:
+                    _LOG.warning(
+                        "hitl_set_requires_action_failed",
+                        run_id=self._sink.run_id,
+                        error=str(set_exc),
+                    )
+                if transitioned:
+                    try:
+                        await self._sink.append_event(
+                            kind="requires_action",
+                            payload={"kind": exc.kind, "payload": dict(exc.payload)},
+                        )
+                    except Exception as evt_exc:
+                        _LOG.warning(
+                            "hitl_event_append_failed",
+                            run_id=self._sink.run_id,
+                            error=str(evt_exc),
+                        )
             raise WorkerShouldReleaseRun(
                 f"interrupt {exc.kind} from run {self._sink.run_id}",
                 details={"interrupt_kind": exc.kind, "payload": dict(exc.payload)},

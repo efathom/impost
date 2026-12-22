@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict
 
 from impost.api.auth import CurrentPrincipal
 from impost.api.deps import StorageDep
+from impost.api.policy import enforce_policy
 from impost.errors import StorageError
 from impost.storage.protocol import MessageRow
 from impost.wire.api import Message
@@ -51,7 +52,11 @@ def _to_message(row: MessageRow) -> Message:
 
 @router.post("", response_model=Message, status_code=status.HTTP_201_CREATED)
 async def append_message(
-    thread_id: str, body: CreateMessageBody, storage: StorageDep, principal: CurrentPrincipal
+    request: Request,
+    thread_id: str,
+    body: CreateMessageBody,
+    storage: StorageDep,
+    principal: CurrentPrincipal,
 ) -> Message:
     thread = await storage.get_thread(thread_id)
     if thread is None:
@@ -64,6 +69,13 @@ async def append_message(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="thread owned by a different principal",
         )
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="message:append",
+        resource_type="message",
+        resource_id=thread_id,
+    )
     try:
         row = await storage.append_message(
             thread_id=thread_id, role=body.role, content=body.content
@@ -81,11 +93,12 @@ async def append_message(
 
 @router.get("", response_model=list[Message])
 async def list_messages(
+    request: Request,
     thread_id: str,
     storage: StorageDep,
     principal: CurrentPrincipal,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
-    before: Annotated[int | None, Query(ge=1)] = None,
+    before: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
 ) -> list[Message]:
     # list_messages for an unknown thread returns an empty list, which is
     # the correct REST semantic for a missing collection (200 + []). A
@@ -98,5 +111,12 @@ async def list_messages(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="thread owned by a different principal",
         )
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="message:list",
+        resource_type="message",
+        resource_id=thread_id,
+    )
     rows = await storage.list_messages(thread_id, limit=limit, before=before)
     return [_to_message(r) for r in rows]

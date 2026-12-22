@@ -137,8 +137,13 @@ class NoopRuntimeSink(RuntimeSink):
         self._storage = None  # type: ignore[assignment]  # noop sink — no real storage
         self._run_id = NOOP_RUN_ID
         self._gen = NOOP_GENERATION
+        self._resume_payload: dict[str, Any] | None = None
+        self._principal = None
         self._session_calls = 0
         self._initial_completed_steps: int | None = None
+
+    async def find_recorded_step(self, *, kind: str, args_hash: str) -> StepRow | None:
+        return None
 
     async def start_step(
         self,

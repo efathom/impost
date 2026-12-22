@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import importlib
 import multiprocessing
 import os
 from pathlib import Path
@@ -13,9 +15,10 @@ import structlog
 from impost.coordinator.lease import run_reaper_when_leader
 from impost.llm.registry import LLMProviderRegistry
 from impost.logging_setup import configure_logging
+from impost.policy.cache import PolicyCache
 from impost.policy.config import load_policy_config
 from impost.policy.registry import build_engine
-from impost.storage.factory import build_storage
+from impost.storage.factory import build_storage, redact_dsn
 from impost.storage.protocol import IStorage
 from impost.tools.gateway import ToolGateway
 from impost.tools.registry import ToolRegistry
@@ -75,114 +78,156 @@ async def run_one_worker(*, dsn: str, registry_path: Path) -> None:
     configure_logging()
     storage = build_storage(dsn)
     await storage.initialize()
-    agent_registry = AgentRegistry.from_yaml(registry_path)
-    llm_providers = LLMProviderRegistry.from_yaml(registry_path)
-    _LOG.info(
-        "registries_loaded",
-        agents=len(agent_registry.names()),
-        providers=len(llm_providers.names()),
-        path=str(registry_path),
-    )
-    sandbox = load_sandbox_policy(registry_path)
-    policy_config = load_policy_config(registry_path)
-    policy_engine = (
-        build_engine(policy_config.engine, default_effect=policy_config.default_effect)
-        if policy_config.enabled
-        else None
-    )
-    gateway = ToolGateway(sandbox=sandbox, policy=policy_engine, policies=sandbox.policies)
-    tool_registry = ToolRegistry.from_yaml(registry_path)
-    _LOG.info("tools_loaded", tools=tool_registry.names())
-    _warn_if_sandbox_is_permissive(sandbox)
-
-    worker = WorkerProcess.new(
-        storage=storage,
-        registry=agent_registry,
-        gateway=gateway,
-        llm_providers=llm_providers,
-        tool_registry=tool_registry,
-    )
-    _LOG.info("worker_started", worker_id=worker.worker_id, dsn=dsn)
-    await worker.register()
-
+    worker: WorkerProcess | None = None
+    liveness_task: asyncio.Task[None] | None = None
+    heartbeat_task: asyncio.Task[None] | None = None
+    policy_cache: PolicyCache | None = None
+    llm_providers: LLMProviderRegistry | None = None
     stop = asyncio.Event()
-    install_shutdown(stop)
-
-    liveness_task = asyncio.create_task(
-        run_reaper_when_leader(storage=storage, stop=stop),
-        name="impost-liveness",
-    )
-    heartbeat_task = asyncio.create_task(
-        _worker_heartbeat_loop(storage=storage, worker_id=worker.worker_id, stop=stop),
-        name="impost-worker-heartbeat",
-    )
-
     try:
+        agent_registry = AgentRegistry.from_yaml(registry_path)
+        llm_providers = LLMProviderRegistry.from_yaml(registry_path)
+        _LOG.info(
+            "registries_loaded",
+            agents=len(agent_registry.names()),
+            providers=len(llm_providers.names()),
+            path=str(registry_path),
+        )
+        sandbox = load_sandbox_policy(registry_path)
+        policy_config = load_policy_config(registry_path)
+        if policy_config.enabled:
+            policy_engine = build_engine(
+                policy_config.engine, default_effect=policy_config.default_effect
+            )
+            policy_cache = PolicyCache(storage=storage, engine=policy_engine, config=policy_config)
+            await policy_cache.start()
+        gateway = ToolGateway(sandbox=sandbox, policy=policy_cache, policies=sandbox.policies)
+        tool_registry = ToolRegistry.from_yaml(registry_path)
+        # Import tool modules so any @compensator decorators register in the
+        # worker process's saga registry before runs begin executing.
+        for tool_name in tool_registry.names():
+            spec = tool_registry.lookup(tool_name)
+            try:
+                importlib.import_module(spec.module)
+            except Exception as imp_exc:  # noqa: BLE001
+                _LOG.warning(
+                    "tool_module_import_failed",
+                    tool=tool_name,
+                    module=spec.module,
+                    error=str(imp_exc),
+                )
+        _LOG.info("tools_loaded", tools=tool_registry.names())
+        _warn_if_sandbox_is_permissive(sandbox)
+
+        worker = WorkerProcess.new(
+            storage=storage,
+            registry=agent_registry,
+            gateway=gateway,
+            llm_providers=llm_providers,
+            tool_registry=tool_registry,
+        )
+        _LOG.info("worker_started", worker_id=worker.worker_id, dsn=redact_dsn(dsn))
+        await worker.register()
+
+        install_shutdown(stop)
+
+        liveness_task = asyncio.create_task(
+            run_reaper_when_leader(storage=storage, stop=stop),
+            name="impost-liveness",
+        )
+        heartbeat_task = asyncio.create_task(
+            _worker_heartbeat_loop(
+                storage=storage,
+                worker_id=worker.worker_id,
+                expected_generation=worker.worker_generation,
+                stop=stop,
+            ),
+            name="impost-worker-heartbeat",
+        )
+
         await worker.run_forever(stop)
     finally:
-        # liveness + worker-heartbeat share the same stop event, so they are
-        # already winding down by the time we reach here. Drain both explicitly
-        # so we don't leak the task across storage.close().
-        #
-        # Every failure mode is contained: ``wait_for`` re-raises whatever the
-        # task raised, and letting that escape would abandon the rest of this
-        # finally — the second task undrained, the worker row never marked
-        # dead (operators then wait out the full heartbeat timeout), and the
-        # engine's connection pool leaked.
-        for task in (liveness_task, heartbeat_task):
+        # Ensure background loops are signalled even if run_forever exited on an
+        # unexpected exception rather than SIGTERM.
+        stop.set()
+        for task in (t for t in (liveness_task, heartbeat_task) if t is not None):
             try:
                 await asyncio.wait_for(task, timeout=5.0)
             except TimeoutError:
                 _LOG.warning(
                     "background_task_did_not_stop",
-                    worker_id=worker.worker_id,
+                    worker_id=worker.worker_id if worker is not None else None,
                     task=task.get_name(),
                 )
                 task.cancel()
+                with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(task, timeout=2.0)
             except asyncio.CancelledError:
                 _LOG.warning(
                     "background_task_cancelled",
-                    worker_id=worker.worker_id,
+                    worker_id=worker.worker_id if worker is not None else None,
                     task=task.get_name(),
                 )
             except Exception as exc:  # noqa: BLE001
                 _LOG.error(
                     "background_task_failed",
-                    worker_id=worker.worker_id,
+                    worker_id=worker.worker_id if worker is not None else None,
                     task=task.get_name(),
                     error=str(exc),
                     exc_info=exc,
                 )
-        _LOG.info("worker_stopped", worker_id=worker.worker_id)
-        # Explicit dead-write so ``impost admin worker list`` / reclaim sees a
-        # cleanly shut-down worker without waiting out the heartbeat timeout.
-        # Best-effort: storage may already be torn down by an external kill.
-        try:
-            await storage.mark_worker_dead(worker_id=worker.worker_id)
-        except Exception as exc:  # noqa: BLE001
-            _LOG.warning(
-                "worker_dead_write_failed",
-                worker_id=worker.worker_id,
-                error=str(exc),
-            )
+        if worker is not None:
+            _LOG.info("worker_stopped", worker_id=worker.worker_id)
+            try:
+                await storage.mark_worker_dead(worker_id=worker.worker_id)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning(
+                    "worker_dead_write_failed",
+                    worker_id=worker.worker_id,
+                    error=str(exc),
+                )
+        if policy_cache is not None:
+            try:
+                await policy_cache.stop()
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("policy_cache_stop_failed", error=str(exc))
+        if llm_providers is not None:
+            try:
+                await llm_providers.aclose()
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("llm_providers_close_failed", error=str(exc))
         await storage.close()
 
 
-async def _worker_heartbeat_loop(*, storage: IStorage, worker_id: str, stop: asyncio.Event) -> None:
+async def _worker_heartbeat_loop(
+    *,
+    storage: IStorage,
+    worker_id: str,
+    stop: asyncio.Event,
+    expected_generation: int | None = None,
+) -> None:
     """Bump the worker's liveness row every ``WORKER_HEARTBEAT_INTERVAL_S`` seconds.
 
-    Advisory only — run reclaim is driven by per-run heartbeats. Runs until
-    ``stop.set()``; a missing row (e.g. storage was reset) is logged and
-    re-registered on the next tick.
+    Passes ``expected_generation`` when provided so an operator ``kill_worker``
+    cannot be undone by a heartbeat: on a fencing mismatch (``ok is False``),
+    this loop sets ``stop`` so the killed worker exits cleanly.
     """
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=WORKER_HEARTBEAT_INTERVAL_S)
         except TimeoutError:
             try:
-                ok = await storage.heartbeat_worker(worker_id=worker_id)
+                ok = await storage.heartbeat_worker(
+                    worker_id=worker_id, expected_generation=expected_generation
+                )
                 if not ok:
-                    _LOG.warning("worker_heartbeat_row_missing", worker_id=worker_id)
+                    _LOG.warning(
+                        "worker_heartbeat_rejected_stopping",
+                        worker_id=worker_id,
+                        expected_generation=expected_generation,
+                    )
+                    stop.set()
+                    return
             except Exception as exc:  # noqa: BLE001
                 _LOG.warning("worker_heartbeat_failed", worker_id=worker_id, error=str(exc))
 

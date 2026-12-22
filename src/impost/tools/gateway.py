@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import signal
 import sys
 from typing import Any
 
@@ -21,8 +23,68 @@ DEFAULT_TIMEOUT_S = 300.0
 DEFAULT_HANG_GRACE_S = 10.0
 DEFAULT_KILL_GRACE_S = 5.0
 MAX_ERROR_DETAIL_BYTES = 8192
+MAX_STDOUT_BYTES = 16 * 1024 * 1024  # 16 MiB cap against OOM flooding
+MAX_STDERR_BYTES = 1 * 1024 * 1024  # 1 MiB cap against OOM flooding
 
 _LOG = structlog.get_logger(__name__)
+
+
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Terminate the subprocess AND any grandchild processes in its session."""
+    if proc.returncode is not None:
+        return
+    if hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+
+
+async def _read_bounded(stream: asyncio.StreamReader | None, *, limit: int) -> tuple[bytes, bool]:
+    """Read up to ``limit`` bytes from ``stream``, returning ``(data, exceeded)``."""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            return b"".join(chunks), False
+        total += len(chunk)
+        if total > limit:
+            return b"".join(chunks)[:limit], True
+        chunks.append(chunk)
+
+
+async def _communicate_bounded(
+    proc: asyncio.subprocess.Process, *, payload: bytes
+) -> tuple[bytes, bytes, bool, bool]:
+    """Send stdin payload and stream-read stdout/stderr with hard memory caps."""
+    if proc.stdin is not None:
+        try:
+            proc.stdin.write(payload)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+    stdout_task = asyncio.create_task(_read_bounded(proc.stdout, limit=MAX_STDOUT_BYTES))
+    stderr_task = asyncio.create_task(_read_bounded(proc.stderr, limit=MAX_STDERR_BYTES))
+    try:
+        (stdout, stdout_exceeded), (stderr, stderr_exceeded) = await asyncio.gather(
+            stdout_task, stderr_task
+        )
+        if stdout_exceeded or stderr_exceeded:
+            _kill_process_group(proc)
+        await proc.wait()
+        return stdout, stderr, stdout_exceeded, stderr_exceeded
+    finally:
+        for task in (stdout_task, stderr_task):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
 
 
 class ToolGateway:
@@ -58,38 +120,54 @@ class ToolGateway:
         timeout_s: float | None = None,
         principal: Principal | None = None,
         run_id: str | None = None,
+        logical_tool_name: str | None = None,
     ) -> ToolResult:
+        effective_name = logical_tool_name or tool_name
         if self._policy is not None and principal is not None:
-            decision = await self._policy.evaluate(
-                PolicyRequest(
-                    principal=principal,
-                    action="tool:invoke",
-                    resource_type="tool",
-                    resource_id=tool_name,
-                    attributes={
-                        "tool": {"capability": capability},
-                        "run": {"id": run_id} if run_id is not None else {},
-                    },
+            try:
+                decision = await self._policy.evaluate(
+                    PolicyRequest(
+                        principal=principal,
+                        action="tool:invoke",
+                        resource_type="tool",
+                        resource_id=effective_name,
+                        attributes={
+                            "tool": {"capability": capability},
+                            "run": {"id": run_id} if run_id is not None else {},
+                        },
+                    )
                 )
-            )
+            except NotImplementedError:
+                raise
+            except Exception as eval_exc:  # noqa: BLE001
+                _LOG.error(
+                    "tool_policy_evaluation_failed",
+                    tool=effective_name,
+                    error=str(eval_exc),
+                )
+                raise PolicyDenied(
+                    f"policy evaluation error for {effective_name}; failing closed",
+                    details={"tool": effective_name, "reason": "policy evaluation error"},
+                ) from eval_exc
             if decision.effect is not Effect.allow:
                 raise PolicyDenied(
-                    f"policy denied tool:invoke for {tool_name}: {decision.reason}",
+                    f"policy denied tool:invoke for {effective_name}: {decision.reason}",
                     details={
                         "policy_id": decision.policy_id,
                         "reason": decision.reason,
-                        "tool": tool_name,
+                        "tool": effective_name,
                     },
                 )
+        effective_timeout = self._default_timeout_s if timeout_s is None else timeout_s
         request = DispatchRequest(
             tool_module=tool_module,
             tool_name=tool_name,
             args_json=args_json,
             capability=capability,
-            timeout_s=timeout_s or self._default_timeout_s,
+            timeout_s=effective_timeout,
         )
-        sandbox = self._policies.get(tool_name, self._sandbox)
-        with otel_span("impost.tool.subprocess", tool=tool_name, module=tool_module):
+        sandbox = self._policies.get(effective_name, self._policies.get(tool_name, self._sandbox))
+        with otel_span("impost.tool.subprocess", tool=effective_name, module=tool_module):
             proc = await asyncio.create_subprocess_exec(
                 self._python_exe,
                 "-m",
@@ -98,32 +176,37 @@ class ToolGateway:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=sandbox.apply(os.environ),
+                start_new_session=True,
             )
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(request.model_dump_json().encode()),
-                timeout=(timeout_s or self._default_timeout_s) + DEFAULT_HANG_GRACE_S,
-            )
-        except TimeoutError:
-            proc.kill()
-            # Reap the zombie so we don't leak a child PID after a hang.
-            # If proc.wait() itself hangs (D-state, e.g. NFS/FUSE/syscall in
-            # uninterruptible sleep), bound the wait so the worker can't be
-            # frozen forever — log + leak the PID rather than the whole worker.
             try:
-                await asyncio.wait_for(proc.wait(), timeout=DEFAULT_KILL_GRACE_S)
-            except TimeoutError:
-                _LOG.error(
-                    "tool_subprocess_unkillable",
-                    pid=proc.pid,
-                    tool=tool_name,
+                stdout, stderr, stdout_exceeded, stderr_exceeded = await asyncio.wait_for(
+                    _communicate_bounded(proc, payload=request.model_dump_json().encode()),
+                    timeout=effective_timeout + DEFAULT_HANG_GRACE_S,
                 )
-                # process is in D-state or pid was already reaped weirdly;
-                # leak the PID rather than hang the worker
+            except TimeoutError:
+                _kill_process_group(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=DEFAULT_KILL_GRACE_S)
+                except TimeoutError:
+                    _LOG.error(
+                        "tool_subprocess_unkillable",
+                        pid=proc.pid,
+                        tool=effective_name,
+                    )
+                raise ToolDispatchError(
+                    f"tool subprocess hung past timeout for {effective_name}",
+                    details={"timeout_s": effective_timeout},
+                ) from None
+            except asyncio.CancelledError:
+                _kill_process_group(proc)
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=DEFAULT_KILL_GRACE_S)
+                raise
+        if stdout_exceeded or stderr_exceeded:
             raise ToolDispatchError(
-                f"tool subprocess hung past timeout for {tool_name}",
-                details={"timeout_s": timeout_s or self._default_timeout_s},
-            ) from None
+                f"tool subprocess output exceeded limit for {effective_name}",
+                details={"stdout_exceeded": stdout_exceeded, "stderr_exceeded": stderr_exceeded},
+            )
         if proc.returncode != 0 or not stdout:
             raise ToolDispatchError(
                 f"tool subprocess exited {proc.returncode} for {tool_name}",

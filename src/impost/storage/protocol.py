@@ -874,7 +874,9 @@ class IStorage(Protocol):
         """
         ...
 
-    async def heartbeat_worker(self, *, worker_id: str) -> bool:
+    async def heartbeat_worker(
+        self, *, worker_id: str, expected_generation: int | None = None
+    ) -> bool:
         """Bump a worker's ``last_heartbeat_at`` and restore ``status='running'``.
 
         Returns True on success; False if the worker row does not exist

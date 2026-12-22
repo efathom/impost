@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import socket
 from dataclasses import dataclass, field
@@ -103,24 +104,67 @@ class WorkerProcess:
                     stop=hb_stop,
                 )
             )
+            exec_task: asyncio.Task[None] | None = None
             try:
                 from impost.worker.execute import execute_run
 
-                await execute_run(
-                    run=run,
-                    registry=self.registry,
-                    tool_registry=self.tool_registry,
-                    gateway=self.gateway,
-                    storage=self.storage,
-                    llm_providers=self.llm_providers,
-                    stop=stop,
+                exec_task = asyncio.create_task(
+                    execute_run(
+                        run=run,
+                        registry=self.registry,
+                        tool_registry=self.tool_registry,
+                        gateway=self.gateway,
+                        storage=self.storage,
+                        llm_providers=self.llm_providers,
+                        stop=stop,
+                    )
                 )
+                done, _ = await asyncio.wait(
+                    {exec_task, hb_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if hb_task in done and exec_task not in done:
+                    # Heartbeat exited early (e.g. FencingViolation because run
+                    # was reclaimed/cancelled). Cancel execute_run immediately
+                    # so a stale worker cannot continue executing or mutating state.
+                    exec_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await exec_task
+                elif exec_task in done:
+                    # Contain any unexpected setup exception (e.g. LookupError
+                    # on unknown agent_id) so one bad run fails cleanly instead
+                    # of killing the worker process in a poison-pill loop.
+                    try:
+                        await exec_task
+                    except Exception as exec_exc:  # noqa: BLE001
+                        _LOG.error(
+                            "execute_run_unhandled_error",
+                            run_id=run.id,
+                            error_type=type(exec_exc).__name__,
+                            error=str(exec_exc),
+                            exc_info=exec_exc,
+                        )
+                        with contextlib.suppress(Exception):
+                            await self.storage.fail_run(
+                                run_id=run.id,
+                                expected_generation=run.fencing_generation,
+                                error={
+                                    "type": type(exec_exc).__name__,
+                                    "message": str(exec_exc),
+                                },
+                            )
             finally:
-                hb_stop.set()
                 try:
-                    await hb_task
-                except FencingViolation:
-                    # Coordinator reclaimed the run; this heartbeat task's failure
-                    # is expected, not a worker-level bug.
-                    _LOG.warning("heartbeat_observed_fencing_violation", run_id=run.id)
-                inc_runs_running(-1)
+                    if exec_task is not None and not exec_task.done():
+                        exec_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await exec_task
+                    hb_stop.set()
+                    try:
+                        await hb_task
+                    except FencingViolation:
+                        # Coordinator reclaimed the run; this heartbeat task's failure
+                        # is expected, not a worker-level bug.
+                        _LOG.warning("heartbeat_observed_fencing_violation", run_id=run.id)
+                finally:
+                    inc_runs_running(-1)

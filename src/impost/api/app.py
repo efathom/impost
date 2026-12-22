@@ -6,15 +6,20 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from impost.api.auth import init_auth
+from impost.api.auth import configure_app_auth, init_auth
 from impost.api.compat.assistants import create_assistants_router
-from impost.api.deps import get_storage, init_storage
+from impost.api.deps import get_storage, set_global_storage
 from impost.api.ratelimit import RateLimitConfig, RateLimiter, RateLimitMiddleware
 from impost.api.routes import agents, events, messages, runs, threads
 from impost.auth.protocol import IKeyProvider
+from impost.policy.cache import PolicyCache
+from impost.policy.config import PolicyConfig
+from impost.policy.registry import build_engine
+from impost.storage.factory import build_storage
+from impost.storage.protocol import IStorage
 
 
 def _resolve_app_version() -> str:
@@ -37,6 +42,7 @@ def create_app(
     assistants_compat_default_agent_id: str | None = None,
     rate_limit: RateLimitConfig | None = None,
     extra_routers: Sequence[APIRouter] | None = None,
+    policy_config: PolicyConfig | None = None,
 ) -> FastAPI:
     """Build a FastAPI app with lifespan-managed storage + auth wiring.
 
@@ -75,13 +81,41 @@ def create_app(
         limiter = RateLimiter(rate_limit)
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # noqa: ARG001
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        owned_storage: IStorage | None = None
+        policy_cache: PolicyCache | None = None
         if dsn is not None:
-            await init_storage(dsn)
+            owned_storage = build_storage(dsn)
+            await owned_storage.initialize()
+            app.state.impost_storage = owned_storage
+            set_global_storage(owned_storage)
+        # Keep fallback module auth in sync for legacy callers that invoke
+        # is_auth_configured() outside a Request, while app.state (configured
+        # eagerly below) remains authoritative per app instance.
         init_auth(key_provider=key_provider, strict=strict_auth)
-        yield
+        if policy_config is not None and policy_config.enabled:
+            active_storage = owned_storage or await get_storage()
+            engine = build_engine(policy_config.engine, default_effect=policy_config.default_effect)
+            policy_cache = PolicyCache(storage=active_storage, engine=engine, config=policy_config)
+            await policy_cache.start()
+            app.state.impost_policy_cache = policy_cache
+        else:
+            app.state.impost_policy_cache = None
+        try:
+            yield
+        finally:
+            if policy_cache is not None:
+                app.state.impost_policy_cache = None
+                await policy_cache.stop()
+            if owned_storage is not None:
+                app.state.impost_storage = None
+                set_global_storage(None)
+                await owned_storage.close()
 
     app = FastAPI(title="impost", version=_resolve_app_version(), lifespan=lifespan)
+    # Bind auth eagerly onto app.state so sub-app mounts (which do not run
+    # child lifespans in Starlette) never silently fail open.
+    configure_app_auth(app, key_provider=key_provider, strict=strict_auth)
 
     if rate_limit is not None:
         app.add_middleware(RateLimitMiddleware, limiter=limiter)
@@ -114,7 +148,7 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/readyz")
-    async def readyz() -> JSONResponse:
+    async def readyz(request: Request) -> JSONResponse:
         """Readiness probe: verifies storage connectivity.
 
         Returns 503 when storage is uninitialised or unreachable so an
@@ -122,11 +156,14 @@ def create_app(
         liveness probe (``/healthz``) stays cheap and DB-free.
         """
         try:
-            storage = await get_storage()
+            storage = await get_storage(request)
         except RuntimeError:
             return JSONResponse(status_code=503, content={"status": "not_ready"})
         try:
-            await storage.list_agents()
+            if hasattr(storage, "ping"):
+                await storage.ping()
+            else:
+                await storage.list_agents()
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=503, content={"status": "not_ready"})
         return JSONResponse(status_code=200, content={"status": "ready"})

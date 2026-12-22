@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import jwt
+import structlog
 from jwt.exceptions import InvalidTokenError
+from pydantic import ValidationError
 
 from impost.auth.protocol import IKeyProvider, Principal
 from impost.errors import ImpostError
+
+_LOG = structlog.get_logger(__name__)
 
 # Clock-skew tolerance (seconds) applied to exp/nbf/iat validation so
 # small clock drift between the token issuer and impost doesn't reject
@@ -24,7 +28,14 @@ class JWTVerificationError(ImpostError):
     """
 
 
-def verify_jwt(*, token: str, key_provider: IKeyProvider) -> Principal:
+def verify_jwt(
+    *,
+    token: str,
+    key_provider: IKeyProvider,
+    audience: str | list[str] | None = None,
+    issuer: str | None = None,
+    require_exp: bool = True,
+) -> Principal:
     """Verify a JWT bearer token and return the resolved Principal.
 
     Reads the token's ``kid`` header (if present) to ask the key
@@ -41,21 +52,29 @@ def verify_jwt(*, token: str, key_provider: IKeyProvider) -> Principal:
         raise JWTVerificationError(f"malformed JWT header: {exc}") from exc
 
     kid = unverified_header.get("kid")
-    try:
-        key, algorithm = key_provider.jwt_verification_key(kid=kid)
-    except Exception as exc:
-        raise JWTVerificationError(f"key provider rejected kid={kid!r}: {exc}") from exc
+    if kid is not None and not isinstance(kid, str):
+        raise JWTVerificationError("malformed JWT header: kid must be a string")
 
     try:
-        # PyJWT validates exp, nbf, iat automatically + signature.
-        # ``aud`` validation is skipped here: impost doesn't know which
-        # audience the operator's tokens target. Callers that need
-        # audience enforcement can inspect Principal.aud in their routes.
+        key, algorithm = key_provider.jwt_verification_key(kid=kid)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("jwt_key_provider_error", kid=kid, error=str(exc))
+        raise JWTVerificationError("unable to resolve signing key") from exc
+
+    required_claims = ["sub", "exp"] if require_exp else ["sub"]
+    options: dict[str, object] = {
+        "require": required_claims,
+        "verify_aud": audience is not None,
+        "verify_iss": issuer is not None,
+    }
+    try:
         payload = jwt.decode(
             token,
             key=key,
             algorithms=[algorithm],
-            options={"require": ["sub"], "verify_aud": False},
+            audience=audience,
+            issuer=issuer,
+            options=options,  # type: ignore[arg-type]
             leeway=JWT_LEEWAY_S,
         )
     except InvalidTokenError as exc:
@@ -64,4 +83,7 @@ def verify_jwt(*, token: str, key_provider: IKeyProvider) -> Principal:
     sub = payload.pop("sub")
     iss = payload.pop("iss", None)
     aud = payload.pop("aud", None)
-    return Principal(sub=sub, iss=iss, aud=aud, claims=payload)
+    try:
+        return Principal(sub=sub, iss=iss, aud=aud, claims=payload)
+    except ValidationError as exc:
+        raise JWTVerificationError("token verification failed: malformed claims") from exc

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 from ctxforge.llm.openrouter_provider import (
     OPENROUTER_BASE_URL,
@@ -34,6 +35,17 @@ if TYPE_CHECKING:
     from voussoir.container import Container
 
 DEFAULT_MODEL = "deepseek/deepseek-v4-flash-0731"
+
+
+def _validated_base_url(raw: str) -> str:
+    parsed = urlparse(raw)
+    if parsed.scheme == "https" and parsed.netloc:
+        return raw
+    if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return raw
+    raise ValueError(
+        f"OPENROUTER_BASE_URL must use https:// (or http://localhost for local dev), got {raw!r}"
+    )
 
 
 def make_openrouter_provider() -> OpenRouterLLMProvider:
@@ -51,11 +63,12 @@ def make_openrouter_provider() -> OpenRouterLLMProvider:
             "make_openrouter_provider requires OPENROUTER_API_KEY — set it in the "
             "environment before running the openrouter e2e test"
         )
+    base_url = _validated_base_url(os.environ.get("OPENROUTER_BASE_URL") or OPENROUTER_BASE_URL)
     return OpenRouterLLMProvider(
         OpenRouterConfig(
             api_key=api_key,
             model=os.environ.get("OPENROUTER_MODEL") or DEFAULT_MODEL,
-            base_url=os.environ.get("OPENROUTER_BASE_URL") or OPENROUTER_BASE_URL,
+            base_url=base_url,
             http_referer=os.environ.get("OPENROUTER_HTTP_REFERER"),
             site_title=os.environ.get("OPENROUTER_SITE_TITLE"),
         )

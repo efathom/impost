@@ -10,12 +10,16 @@ environment from the CLI.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+from contextvars import ContextVar
 from importlib.resources import as_file, files
 from pathlib import Path
 
 import click
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
+
+_RESOURCE_STACK: ContextVar[ExitStack | None] = ContextVar("_RESOURCE_STACK", default=None)
 
 _DSN_HELP = (
     "Storage DSN. If set, overrides alembic.ini's sqlalchemy.url on the "
@@ -34,19 +38,17 @@ def _bundled_alembic_ini() -> Path | None:
     (site-packages, zip-app, etc.). Absent in an editable install, where the
     file lives at the repo root instead.
 
-    A named module-level function rather than an inline branch so tests can
-    neutralise this source the same way they neutralise
-    ``_EDITABLE_ALEMBIC_INI``. Without a symmetric handle, a test that wants
-    "no alembic.ini anywhere" can only silence some of the sources and its
-    result depends on whether the package was installed editable or as a
-    wheel.
+    When called inside an active ``_RESOURCE_STACK`` (set by ``db_upgrade`` /
+    ``db_revision``), the ``as_file`` context is kept open until the command
+    completes so temporary files extracted from zipped archives remain valid.
     """
     bundled = files("impost").joinpath("alembic.ini")
     if not bundled.is_file():
         return None
-    # `as_file` returns a real Path even when the package lives in a zip.
-    # Used as a context manager for zip-safe access; AlembicConfig only
-    # needs the string path, so we materialise it once.
+    stack = _RESOURCE_STACK.get()
+    if stack is not None:
+        path = stack.enter_context(as_file(bundled))
+        return path if path.exists() else None
     with as_file(bundled) as path:
         return path if path.exists() else None
 
@@ -90,6 +92,10 @@ def _resolve_script_location(script_location: str, ini_path: Path) -> Path:
         return candidate
     # Wheel-install fallback: locate the migrations package directly.
     pkg = files("impost.storage").joinpath("migrations")
+    stack = _RESOURCE_STACK.get()
+    if stack is not None:
+        path = stack.enter_context(as_file(pkg))
+        return Path(str(path)).resolve()
     with as_file(pkg) as path:
         return Path(str(path)).resolve()
 
@@ -101,7 +107,7 @@ def _build_config(*, dsn: str | None, ini_path: Path) -> AlembicConfig:
     file's parent directory so ``impost db upgrade`` works regardless of
     CWD. Sets ``sqlalchemy.url`` directly on the Config (no process-env
     mutation) — ``env.py`` reads the config option as fallback when
-    ``ALEMBIC_DB_URL`` is unset.
+    ``ALEMBIC_DB_URL`` is unset, and normalizes sync DSNs to async drivers.
     """
     if not ini_path.exists():
         raise click.ClickException(f"alembic.ini not found at {ini_path}")
@@ -119,7 +125,12 @@ def _build_config(*, dsn: str | None, ini_path: Path) -> AlembicConfig:
         )
 
     if dsn:
-        cfg.set_main_option("sqlalchemy.url", dsn)
+        # Store raw URL on attributes (no ConfigParser interpolation, safe for
+        # URL-encoded passwords containing `%`) AND escape `%` -> `%%` for
+        # set_main_option so get_main_option returns the exact URL without
+        # raising InterpolationSyntaxError. env.py normalizes sync/bare DSNs.
+        cfg.attributes["sqlalchemy.url"] = dsn
+        cfg.set_main_option("sqlalchemy.url", dsn.replace("%", "%%"))
         # Marker read by env.py so an exported ALEMBIC_DB_URL cannot silently
         # redirect an explicit --dsn / IMPOST_DSN to a different database.
         cfg.set_main_option("impost_dsn_explicit", "1")
@@ -143,8 +154,13 @@ def db() -> None:
 )
 def db_upgrade(revision: str, dsn: str | None, ini_path: Path | None) -> None:
     """Apply Alembic migrations up to REVISION (default: head)."""
-    cfg = _build_config(dsn=dsn, ini_path=_resolve_alembic_ini(ini_path))
-    alembic_command.upgrade(cfg, revision)
+    with ExitStack() as stack:
+        tok = _RESOURCE_STACK.set(stack)
+        try:
+            cfg = _build_config(dsn=dsn, ini_path=_resolve_alembic_ini(ini_path))
+            alembic_command.upgrade(cfg, revision)
+        finally:
+            _RESOURCE_STACK.reset(tok)
     click.echo(f"Upgraded to {revision}")
 
 
@@ -171,6 +187,11 @@ def db_revision(
     ini_path: Path | None,
 ) -> None:
     """Create a new Alembic revision file."""
-    cfg = _build_config(dsn=dsn, ini_path=_resolve_alembic_ini(ini_path))
-    alembic_command.revision(cfg, message=message, autogenerate=autogenerate)
+    with ExitStack() as stack:
+        tok = _RESOURCE_STACK.set(stack)
+        try:
+            cfg = _build_config(dsn=dsn, ini_path=_resolve_alembic_ini(ini_path))
+            alembic_command.revision(cfg, message=message, autogenerate=autogenerate)
+        finally:
+            _RESOURCE_STACK.reset(tok)
     click.echo(f"Created revision: {message!r}")

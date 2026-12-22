@@ -21,6 +21,7 @@ from typing import Any
 
 import structlog
 
+from impost.auth.protocol import ANONYMOUS_PRINCIPAL_SUB, Principal
 from impost.errors import FencingViolation
 from impost.llm.registry import LLMProviderRegistry
 from impost.observability.metrics import (
@@ -31,12 +32,18 @@ from impost.observability.otel import otel_span
 from impost.storage.protocol import IStorage, RunRow
 from impost.tools.gateway import ToolGateway
 from impost.tools.registry import ToolRegistry
-from impost.voussoir_bridge import (
-    RELEASE_RUN_EXCEPTIONS,
-    RuntimeSink,
-    build_runtime_container,
-)
 from impost.worker.registry import AgentRegistry
+
+try:
+    from impost.voussoir_bridge import (
+        RELEASE_RUN_EXCEPTIONS,
+        RuntimeSink,
+        build_runtime_container,
+    )
+except ImportError:  # pragma: no cover -- optional `voussoir` extra not installed
+    RELEASE_RUN_EXCEPTIONS = ()
+    RuntimeSink = None  # type: ignore[assignment,misc]
+    build_runtime_container = None  # type: ignore[assignment]
 
 _LOG = structlog.get_logger(__name__)
 
@@ -107,73 +114,107 @@ async def execute_run(
     exit-time snapshot on shutdown (see middleware.py), keeping reclaim
     resumes as fresh as the SIGTERM moment.
     """
-    agent_name = await _agent_name_for_run(run, storage)
-    loaded = registry.lookup(agent_name, run.agent_version_pin)
-
-    # HITL loop guard. An agent that raises the same InterruptRequest
-    # deterministically would otherwise cycle requires_action -> operator
-    # resume -> re-claim -> requires_action without bound, appending an
-    # interrupt row and a fencing bump each time. Fail the run loudly instead
-    # so operators see a real error rather than a run that never finishes.
-    interrupt_count = await storage.count_interrupts(run_id=run.id)
-    if interrupt_count > MAX_INTERRUPTS_PER_RUN:
-        _LOG.error(
-            "interrupt_limit_exceeded",
-            run_id=run.id,
-            interrupts=interrupt_count,
-            limit=MAX_INTERRUPTS_PER_RUN,
+    started = time.monotonic()
+    if build_runtime_container is None or RuntimeSink is None:
+        raise ImportError(
+            "impost.worker.execute requires the optional 'voussoir' extra "
+            "(install with `pip install 'impost[voussoir]'`)"
         )
-        await storage.fail_run(
+
+    agent_name = await _agent_name_for_run(run, storage)
+    bridge: Any = None
+    try:
+        loaded = registry.lookup(agent_name, run.agent_version_pin)
+
+        # HITL loop guard. An agent that raises the same InterruptRequest
+        # deterministically would otherwise cycle requires_action -> operator
+        # resume -> re-claim -> requires_action without bound, appending an
+        # interrupt row and a fencing bump each time. Fail the run loudly instead
+        # so operators see a real error rather than a run that never finishes.
+        interrupt_count = await storage.count_interrupts(run_id=run.id)
+        if interrupt_count > MAX_INTERRUPTS_PER_RUN:
+            _LOG.error(
+                "interrupt_limit_exceeded",
+                run_id=run.id,
+                interrupts=interrupt_count,
+                limit=MAX_INTERRUPTS_PER_RUN,
+            )
+            failed_ok = await storage.fail_run(
+                run_id=run.id,
+                expected_generation=run.fencing_generation,
+                error={
+                    "type": "InterruptLimitExceeded",
+                    "message": (
+                        f"run paused for human input {interrupt_count} times "
+                        f"(limit {MAX_INTERRUPTS_PER_RUN}); the agent is re-raising the same "
+                        "interrupt instead of consuming the resumed payload"
+                    ),
+                },
+            )
+            inc_runs_completed(1)
+            record_run_duration_ms((time.monotonic() - started) * 1000)
+            if failed_ok:
+                await _compensate_if_needed(run_id=run.id, storage=storage, gateway=gateway)
+            return
+
+        # Operator's resume payload, if this claim follows a HITL resume. Threaded
+        # into the sink so bridge components can hand it back to the agent that
+        # requested the pause.
+        resumed = await storage.get_last_resumed_interrupt(run_id=run.id)
+
+        # Resolve the owning thread's principal so tool:invoke policy checks
+        # always receive an impost Principal in production (never None).
+        run_principal = await _principal_for_run(run, storage)
+
+        sink = RuntimeSink(
+            storage=storage,
             run_id=run.id,
             expected_generation=run.fencing_generation,
-            error={
-                "type": "InterruptLimitExceeded",
-                "message": (
-                    f"run paused for human input {interrupt_count} times "
-                    f"(limit {MAX_INTERRUPTS_PER_RUN}); the agent is re-raising the same "
-                    "interrupt instead of consuming the resumed payload"
-                ),
-            },
+            resume_payload=resumed.resumed_with_json if resumed is not None else None,
+            principal=run_principal,
         )
+
+        # Resolve the agent's declared LLM provider for this run.
+        real_llm = llm_providers.lookup(loaded.spec.llm_provider)
+
+        # impost's marker protocol carries only `name: str`; the bridge requires
+        # the richer ctxforge.protocols.llm.ILLMProvider surface. mypy treats
+        # ctxforge as Any (ignore_missing_imports), so this passes without a
+        # cast — the boundary is enforced at runtime by the bridge.
+        bridge = build_runtime_container(
+            real_llm=real_llm,
+            gateway=gateway,
+            sink=sink,
+            registry=tool_registry,
+            model=run.model,
+            temperature=run.temperature,
+            stop=stop,
+        )
+
+        # Factory contract: receives the runtime-mediated container, returns a
+        # fresh Agent built with it. impost never touches agent.container after.
+        agent = loaded.factory(bridge.container)
+        agent.middleware.append(bridge.middleware)
+
+        text_input = resolve_text_input(run.input_json, run_id=run.id)
+    except Exception as setup_exc:  # noqa: BLE001
+        _LOG.error(
+            "run_setup_failed",
+            run_id=run.id,
+            error_type=type(setup_exc).__name__,
+            error=str(setup_exc),
+        )
+        failed_ok = await storage.fail_run(
+            run_id=run.id,
+            expected_generation=run.fencing_generation,
+            error={"type": type(setup_exc).__name__, "message": str(setup_exc)},
+        )
+        inc_runs_completed(1)
+        record_run_duration_ms((time.monotonic() - started) * 1000)
+        if failed_ok:
+            await _compensate_if_needed(run_id=run.id, storage=storage, gateway=gateway)
         return
 
-    # Operator's resume payload, if this claim follows a HITL resume. Threaded
-    # into the sink so bridge components can hand it back to the agent that
-    # requested the pause.
-    resumed = await storage.get_last_resumed_interrupt(run_id=run.id)
-
-    sink = RuntimeSink(
-        storage=storage,
-        run_id=run.id,
-        expected_generation=run.fencing_generation,
-        resume_payload=resumed.resumed_with_json if resumed is not None else None,
-    )
-
-    # Resolve the agent's declared LLM provider for this run.
-    real_llm = llm_providers.lookup(loaded.spec.llm_provider)
-
-    # impost's marker protocol carries only `name: str`; the bridge requires
-    # the richer ctxforge.protocols.llm.ILLMProvider surface. mypy treats
-    # ctxforge as Any (ignore_missing_imports), so this passes without a
-    # cast — the boundary is enforced at runtime by the bridge.
-    bridge = build_runtime_container(
-        real_llm=real_llm,
-        gateway=gateway,
-        sink=sink,
-        registry=tool_registry,
-        model=run.model,
-        temperature=run.temperature,
-        stop=stop,
-    )
-
-    # Factory contract: receives the runtime-mediated container, returns a
-    # fresh Agent built with it. impost never touches agent.container after.
-    agent = loaded.factory(bridge.container)
-    agent.middleware.append(bridge.middleware)
-
-    text_input = resolve_text_input(run.input_json, run_id=run.id)
-
-    started = time.monotonic()
     with otel_span("impost.run.execute", run_id=run.id, agent=agent_name):
         try:
             try:
@@ -196,44 +237,33 @@ async def execute_run(
                 # + transitioned the run to ``requires_action``, so failing
                 # the run now would clobber that state.
                 _LOG.info("run_paused_for_action", run_id=run.id)
-                await sink.append_event(kind="worker_released", payload={"reason": "interrupt"})
+                try:
+                    await sink.append_event(kind="worker_released", payload={"reason": "interrupt"})
+                except Exception as evt_exc:  # noqa: BLE001
+                    _LOG.warning("worker_released_event_failed", run_id=run.id, error=str(evt_exc))
                 return
             except FencingViolation:
                 _LOG.warning("fencing_violation", run_id=run.id)
-                await sink.append_event(kind="worker_released", payload={"reason": "reclaimed"})
+                try:
+                    await sink.append_event(kind="worker_released", payload={"reason": "reclaimed"})
+                except Exception as evt_exc:  # noqa: BLE001
+                    _LOG.warning("worker_released_event_failed", run_id=run.id, error=str(evt_exc))
                 return
             except Exception as exc:
-                await storage.fail_run(
+                failed_ok = await storage.fail_run(
                     run_id=run.id,
                     expected_generation=run.fencing_generation,
                     error={"type": type(exc).__name__, "message": str(exc)},
                 )
+                if not failed_ok:
+                    # Stale worker lost fencing (run was reclaimed, cancelled, or
+                    # already finished) — MUST NOT run saga compensation against a
+                    # live or completed run!
+                    _LOG.warning("fail_run_rejected_by_fencing", run_id=run.id)
+                    return
                 inc_runs_completed(1)
                 record_run_duration_ms((time.monotonic() - started) * 1000)
-                # D3: trigger reverse-order saga compensation if any compensations
-                # were recorded for this run's tools. Best-effort: a saga that
-                # fails to compensate is logged + status set to compensation_failed,
-                # but execute_run still returns cleanly so the worker continues.
-                # Lazy import keeps top-of-file imports clean + avoids any circular
-                # risk between worker/ and coordinator/.
-                try:
-                    from impost.coordinator.saga_replay import compensate_saga
-
-                    saga = await storage.get_or_create_saga(run_id=run.id)
-                    pending = await storage.list_pending_compensations(saga_id=saga.id)
-                    if pending:
-                        await compensate_saga(
-                            saga_id=saga.id,
-                            run_id=run.id,
-                            storage=storage,
-                            gateway=gateway,
-                        )
-                except Exception as saga_exc:  # noqa: BLE001
-                    _LOG.error(
-                        "saga_compensation_setup_failed",
-                        run_id=run.id,
-                        error=str(saga_exc),
-                    )
+                await _compensate_if_needed(run_id=run.id, storage=storage, gateway=gateway)
                 return
 
             # AgentResult carries a ``taint: set[Trust]`` field; the default
@@ -260,7 +290,54 @@ async def execute_run(
             # appends get cancelled when the next run claims storage or pool
             # shutdown closes the engine. Bridge owns the sink, so this stays
             # decoupled from voussoir types in this module.
-            await bridge.telemetry.drain()
+            if bridge is not None:
+                await bridge.telemetry.drain()
+
+
+async def _compensate_if_needed(*, run_id: str, storage: IStorage, gateway: ToolGateway) -> None:
+    """Trigger reverse-order saga compensation only if a saga with pending rows exists."""
+    try:
+        from impost.coordinator.saga_replay import compensate_saga
+
+        if hasattr(storage, "get_saga_for_run"):
+            saga = await storage.get_saga_for_run(run_id=run_id)
+            if saga is None:
+                return
+        else:
+            saga = await storage.get_or_create_saga(run_id=run_id)
+        pending = await storage.list_pending_compensations(saga_id=saga.id)
+        if pending:
+            await compensate_saga(
+                saga_id=saga.id,
+                run_id=run_id,
+                storage=storage,
+                gateway=gateway,
+            )
+    except Exception as saga_exc:  # noqa: BLE001
+        _LOG.error(
+            "saga_compensation_setup_failed",
+            run_id=run_id,
+            error=str(saga_exc),
+        )
+
+
+async def _principal_for_run(run: RunRow, storage: IStorage) -> Principal:
+    """Reconstruct the impost Principal from the run's owning thread."""
+    thread = await storage.get_thread(run.thread_id)
+    raw = thread.principal_json if thread is not None else None
+    if isinstance(raw, dict) and isinstance(raw.get("sub"), str) and raw["sub"]:
+        raw_claims = raw.get("claims")
+        claims: dict[str, Any] = dict(raw_claims) if isinstance(raw_claims, dict) else {}
+        iss = raw.get("iss") if isinstance(raw.get("iss"), str) else None
+        raw_aud = raw.get("aud")
+        aud: str | list[str] | None = (
+            raw_aud
+            if isinstance(raw_aud, str)
+            or (isinstance(raw_aud, list) and all(isinstance(x, str) for x in raw_aud))
+            else None
+        )
+        return Principal(sub=raw["sub"], iss=iss, aud=aud, claims=claims)
+    return Principal(sub=ANONYMOUS_PRINCIPAL_SUB)
 
 
 async def _agent_name_for_run(run: RunRow, storage: IStorage) -> str:

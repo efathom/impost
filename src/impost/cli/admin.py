@@ -56,10 +56,16 @@ def _load_compensator_modules(config_path: Path) -> list[str]:
             "--config <path/to/impost.yaml>."
         )
     doc = yaml.safe_load(config_path.read_text()) or {}
-    modules = {entry["module"] for entry in doc.get("tools", []) if "module" in entry}
+    if not isinstance(doc, dict):
+        raise click.ClickException(f"{config_path} must contain a YAML mapping")
+    modules = {
+        entry["module"]
+        for entry in (doc.get("tools") or [])
+        if isinstance(entry, dict) and "module" in entry
+    }
     # Agent entry points often define tools (and their compensators) too.
-    for entry in doc.get("agents", []):
-        entry_point = entry.get("entry_point", "")
+    for entry in doc.get("agents") or []:
+        entry_point = entry.get("entry_point", "") if isinstance(entry, dict) else ""
         if ":" in entry_point:
             modules.add(entry_point.split(":", 1)[0])
     for module in sorted(modules):
@@ -301,8 +307,10 @@ def saga_compensate(saga_id: str, step_seq: int | None, dsn: str, config_path: P
 
             from impost.coordinator.saga_replay import compensate_saga
             from impost.tools.gateway import ToolGateway
+            from impost.tools.sandbox import load_sandbox_policy
 
-            gateway = ToolGateway()
+            sandbox = load_sandbox_policy(config_path)
+            gateway = ToolGateway(sandbox=sandbox, policies=sandbox.policies)
             ok = await compensate_saga(
                 saga_id=saga_id,
                 run_id=saga.run_id,

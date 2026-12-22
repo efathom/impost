@@ -21,11 +21,12 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, Field
 
 from impost.api.auth import CurrentPrincipal
 from impost.api.deps import StorageDep
+from impost.api.policy import enforce_policy
 from impost.coordinator.interrupts import prepare_resume
 from impost.errors import StorageError
 from impost.observability.metrics import inc_runs_queued
@@ -52,7 +53,7 @@ class CreateRunBody(BaseModel):
     input: dict[str, Any] | None = None
     model: str | None = None
     temperature: float | None = None
-    idempotency_key: str | None = None
+    idempotency_key: str | None = Field(default=None, min_length=1)
 
 
 class SubmitToolOutputBody(BaseModel):
@@ -142,6 +143,7 @@ async def _assert_run_owned(storage: IStorage, run: RunRow, principal_sub: str) 
 
 @thread_runs_router.post("", response_model=Run, status_code=status.HTTP_201_CREATED)
 async def create_run(
+    request: Request,
     thread_id: str,
     body: CreateRunBody,
     storage: StorageDep,
@@ -154,11 +156,19 @@ async def create_run(
             detail=f"thread {thread_id} not found",
         )
 
-    if thread.principal_json is not None and thread.principal_json["sub"] != principal.sub:
+    if thread.principal_json is not None and thread.principal_json.get("sub") != principal.sub:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="thread owned by a different principal",
         )
+
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="run:create",
+        resource_type="run",
+        resource_id=thread_id,
+    )
 
     in_flight = await storage.get_in_flight_run_for_thread(thread_id)
     if in_flight is not None:
@@ -183,9 +193,10 @@ async def create_run(
             detail=f"agent {thread.agent_id} not found",
         )
 
+    new_run_id = str(uuid4())
     try:
         row = await storage.create_run(
-            id=str(uuid4()),
+            id=new_run_id,
             thread_id=thread_id,
             agent_id=thread.agent_id,
             agent_version_pin=agent.version,
@@ -199,16 +210,31 @@ async def create_run(
         # the INSERT) — surface as 404 instead of 500.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
-    inc_runs_queued(1)
+    if row.thread_id != thread_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="idempotency_key belongs to a different thread",
+        )
+    if row.id == new_run_id:
+        inc_runs_queued(1)
     return _to_run(row, requires_action=None)
 
 
 @runs_router.get("/{run_id}", response_model=Run)
-async def get_run(run_id: str, storage: StorageDep, principal: CurrentPrincipal) -> Run:
+async def get_run(
+    request: Request, run_id: str, storage: StorageDep, principal: CurrentPrincipal
+) -> Run:
     row = await storage.get_run(run_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="run not found")
     await _assert_run_owned(storage, row, principal.sub)
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="run:read",
+        resource_type="run",
+        resource_id=run_id,
+    )
     ra = await _hydrate_requires_action(storage, row)
     return _to_run(row, requires_action=ra)
 
@@ -217,7 +243,11 @@ async def get_run(run_id: str, storage: StorageDep, principal: CurrentPrincipal)
     "/{run_id}/submit_tool_output", response_model=Run, status_code=status.HTTP_200_OK
 )
 async def submit_tool_output(
-    run_id: str, body: SubmitToolOutputBody, storage: StorageDep, principal: CurrentPrincipal
+    request: Request,
+    run_id: str,
+    body: SubmitToolOutputBody,
+    storage: StorageDep,
+    principal: CurrentPrincipal,
 ) -> Run:
     """Resume a run that's parked at requires_action.
 
@@ -230,6 +260,13 @@ async def submit_tool_output(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="run not found")
     await _assert_run_owned(storage, row, principal.sub)
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="run:submit_output",
+        resource_type="run",
+        resource_id=run_id,
+    )
 
     if row.status != RunStatus.requires_action.value:
         raise HTTPException(
@@ -294,7 +331,9 @@ async def submit_tool_output(
         409: {"description": "run already terminal"},
     },
 )
-async def cancel_run(run_id: str, storage: StorageDep, principal: CurrentPrincipal) -> Run:
+async def cancel_run(
+    request: Request, run_id: str, storage: StorageDep, principal: CurrentPrincipal
+) -> Run:
     """Force-terminate a queued / running / requires_action / cancelling run.
 
     Bumps fencing_generation so any worker still holding the run will see
@@ -307,6 +346,13 @@ async def cancel_run(run_id: str, storage: StorageDep, principal: CurrentPrincip
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="run not found")
     await _assert_run_owned(storage, row, principal.sub)
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="run:cancel",
+        resource_type="run",
+        resource_id=run_id,
+    )
 
     try:
         cancelled = await storage.cancel_run(run_id=run_id)
@@ -332,7 +378,7 @@ async def cancel_run(run_id: str, storage: StorageDep, principal: CurrentPrincip
 
 @runs_router.get("/{run_id}/checkpoints", response_model=list[Checkpoint])
 async def list_checkpoints(
-    run_id: str, storage: StorageDep, principal: CurrentPrincipal
+    request: Request, run_id: str, storage: StorageDep, principal: CurrentPrincipal
 ) -> list[Checkpoint]:
     """List checkpoints for a run, oldest-first by ``after_step_seq``.
 
@@ -347,6 +393,13 @@ async def list_checkpoints(
     if run is None:
         return []
     await _assert_run_owned(storage, run, principal.sub)
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="run:checkpoints",
+        resource_type="run",
+        resource_id=run_id,
+    )
     rows = await storage.list_checkpoints(run_id=run_id)
     return [
         Checkpoint(
@@ -370,6 +423,7 @@ async def list_checkpoints(
     },
 )
 async def replay_run(
+    request: Request,
     run_id: str,
     body: ReplayFromCheckpointRequest,
     storage: StorageDep,
@@ -396,6 +450,13 @@ async def replay_run(
     if source is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="run not found")
     await _assert_run_owned(storage, source, principal.sub)
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="run:replay",
+        resource_type="run",
+        resource_id=run_id,
+    )
 
     # Replay creates a new run on the SAME thread, so it must respect the
     # one-in-flight-run-per-thread invariant that create_run enforces.
@@ -427,8 +488,9 @@ async def replay_run(
         # semantically invalid for this run). Distinct from a missing
         # checkpoint which surfaces as 404 above.
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 
+    inc_runs_queued(1)
     return _to_run(new_run, requires_action=None)

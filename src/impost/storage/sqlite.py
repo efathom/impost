@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
 
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import delete, event, func, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
@@ -75,21 +75,33 @@ class SQLiteStorage:
     """SQLite-backed storage. Single-writer. For dev + tests only."""
 
     def __init__(self, dsn: str) -> None:
-        self._dsn = dsn if dsn.startswith("sqlite") else f"sqlite+aiosqlite:///{dsn}"
+        if dsn.startswith("sqlite://"):
+            self._dsn = "sqlite+aiosqlite://" + dsn[len("sqlite://") :]
+        elif dsn.startswith("sqlite+"):
+            self._dsn = dsn
+        else:
+            self._dsn = f"sqlite+aiosqlite:///{dsn}"
         self._engine: AsyncEngine | None = None
         self._sessionmaker: async_sessionmaker[AsyncSession] | None = None
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
+        if self._engine is not None:
+            return
         self._engine = create_async_engine(self._dsn, future=True)
+        is_memory = ":memory:" in self._dsn
 
         # SQLite defaults FK enforcement OFF; turn it on per-connection so dev
-        # behavior matches production Postgres. Without this, FK violations
-        # silently pass on SQLite and only fail in prod.
+        # behavior matches production Postgres, and enable WAL + busy_timeout on
+        # file-backed DBs so multi-connection/admin CLI access doesn't fail with
+        # "database is locked".
         @event.listens_for(self._engine.sync_engine, "connect")
         def _enable_sqlite_fks(dbapi_connection: Any, _connection_record: Any) -> None:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            if not is_memory:
+                cursor.execute("PRAGMA journal_mode=WAL")
             cursor.close()
 
         async with self._engine.begin() as conn:
@@ -100,6 +112,7 @@ class SQLiteStorage:
         if self._engine is not None:
             await self._engine.dispose()
             self._engine = None
+        self._sessionmaker = None
 
     def _session(self) -> AsyncSession:
         if self._sessionmaker is None:
@@ -117,7 +130,7 @@ class SQLiteStorage:
         version: str,
         config_path: str | None,
     ) -> AgentRow:
-        async with self._session() as session:
+        async with self._lock, self._session() as session:
             row = Agent(
                 id=id,
                 name=name,
@@ -127,7 +140,13 @@ class SQLiteStorage:
                 registered_at=datetime.now(tz=UTC),
             )
             session.add(row)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                raise StorageError(
+                    f"create_agent failed: conflict on id={id!r} or ({name!r}, {version!r})",
+                    details={"cause": str(exc.orig)},
+                ) from exc
             return AgentRow.model_validate(row, from_attributes=True)
 
     async def get_agent(self, agent_id: str) -> AgentRow | None:
@@ -139,7 +158,9 @@ class SQLiteStorage:
 
     async def list_agents(self) -> list[AgentRow]:
         async with self._session() as session:
-            result = await session.execute(select(Agent))
+            result = await session.execute(
+                select(Agent).where(Agent.deleted_at.is_(None)).order_by(Agent.registered_at.asc())
+            )
             return [
                 AgentRow.model_validate(r, from_attributes=True) for r in result.scalars().all()
             ]
@@ -250,10 +271,15 @@ class SQLiteStorage:
 
     # ---------------- Runs ----------------
 
-    async def _get_run_by_idempotency_key(self, idempotency_key: str) -> RunRow | None:
+    async def _get_run_by_idempotency_key(
+        self, thread_id: str, idempotency_key: str
+    ) -> RunRow | None:
         async with self._session() as session:
             result = await session.execute(
-                select(Run).where(Run.idempotency_key == idempotency_key)
+                select(Run).where(
+                    Run.thread_id == thread_id,
+                    Run.idempotency_key == idempotency_key,
+                )
             )
             row = result.scalar_one_or_none()
             if row is None:
@@ -272,11 +298,13 @@ class SQLiteStorage:
         model: str | None = None,
         temperature: float | None = None,
     ) -> RunRow:
+        if idempotency_key == "":
+            raise StorageError("idempotency_key must not be empty")
         if idempotency_key is not None:
-            existing = await self._get_run_by_idempotency_key(idempotency_key)
+            existing = await self._get_run_by_idempotency_key(thread_id, idempotency_key)
             if existing is not None:
                 return existing
-        async with self._session() as session:
+        async with self._lock, self._session() as session:
             row = Run(
                 id=id,
                 thread_id=thread_id,
@@ -305,7 +333,7 @@ class SQLiteStorage:
                 if idempotency_key is not None:
                     # Concurrent create won the race — return its row instead
                     # of surfacing the unique-constraint violation.
-                    winner = await self._get_run_by_idempotency_key(idempotency_key)
+                    winner = await self._get_run_by_idempotency_key(thread_id, idempotency_key)
                     if winner is not None:
                         return winner
                 # FK violation when thread_id / agent_id does not name a
@@ -387,13 +415,22 @@ class SQLiteStorage:
             await session.commit()
             return RunRow.model_validate(row, from_attributes=True)
 
+    async def ping(self) -> None:
+        """Cheap connectivity check (`SELECT 1`) for readiness probes."""
+        async with self._session() as session:
+            await session.execute(text("SELECT 1"))
+
     async def heartbeat_run(self, *, run_id: str, expected_generation: int) -> bool:
         async with self._lock, self._session() as session:
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(
                     update(Run)
-                    .where(Run.id == run_id, Run.fencing_generation == expected_generation)
+                    .where(
+                        Run.id == run_id,
+                        Run.fencing_generation == expected_generation,
+                        Run.status == RunStatus.running,
+                    )
                     .values(last_heartbeat_at=datetime.now(tz=UTC))
                 ),
             )
@@ -404,13 +441,15 @@ class SQLiteStorage:
         self, *, run_id: str, expected_generation: int, result: dict[str, Any]
     ) -> bool:
         async with self._lock, self._session() as session:
-            run = await session.get(Run, run_id)
-            worker_id = run.claimed_by_worker if run is not None else None
             r = cast(
                 "CursorResult[Any]",
                 await session.execute(
                     update(Run)
-                    .where(Run.id == run_id, Run.fencing_generation == expected_generation)
+                    .where(
+                        Run.id == run_id,
+                        Run.fencing_generation == expected_generation,
+                        Run.status == RunStatus.running,
+                    )
                     .values(
                         status=RunStatus.completed,
                         result_json=result,
@@ -419,10 +458,10 @@ class SQLiteStorage:
                     )
                 ),
             )
-            if r.rowcount == 1 and worker_id is not None:
+            if r.rowcount == 1:
                 await session.execute(
                     update(Worker)
-                    .where(Worker.id == worker_id, Worker.current_run_id == run_id)
+                    .where(Worker.current_run_id == run_id)
                     .values(current_run_id=None)
                 )
             await session.commit()
@@ -432,13 +471,15 @@ class SQLiteStorage:
         self, *, run_id: str, expected_generation: int, error: dict[str, Any]
     ) -> bool:
         async with self._lock, self._session() as session:
-            run = await session.get(Run, run_id)
-            worker_id = run.claimed_by_worker if run is not None else None
             r = cast(
                 "CursorResult[Any]",
                 await session.execute(
                     update(Run)
-                    .where(Run.id == run_id, Run.fencing_generation == expected_generation)
+                    .where(
+                        Run.id == run_id,
+                        Run.fencing_generation == expected_generation,
+                        Run.status == RunStatus.running,
+                    )
                     .values(
                         status=RunStatus.failed,
                         error_json=error,
@@ -447,10 +488,10 @@ class SQLiteStorage:
                     )
                 ),
             )
-            if r.rowcount == 1 and worker_id is not None:
+            if r.rowcount == 1:
                 await session.execute(
                     update(Worker)
-                    .where(Worker.id == worker_id, Worker.current_run_id == run_id)
+                    .where(Worker.current_run_id == run_id)
                     .values(current_run_id=None)
                 )
             await session.commit()
@@ -630,6 +671,23 @@ class SQLiteStorage:
                 return None
             return StepRow.model_validate(row, from_attributes=True)
 
+    async def get_completed_step_at_position(self, *, run_id: str, position: int) -> StepRow | None:
+        """Return the 1-indexed Nth completed step for ``run_id`` ordered by seq ASC."""
+        if position < 1:
+            return None
+        async with self._session() as session:
+            result = await session.execute(
+                select(Step)
+                .where(Step.run_id == run_id, Step.status == "completed")
+                .order_by(Step.seq.asc())
+                .offset(position - 1)
+                .limit(1)
+            )
+            row = result.scalar_one_or_none()
+            if row is None:
+                return None
+            return StepRow.model_validate(row, from_attributes=True)
+
     async def count_completed_steps(self, *, run_id: str) -> int:
         async with self._session() as session:
             result = await session.execute(
@@ -685,8 +743,8 @@ class SQLiteStorage:
             run = await session.get(Run, run_id)
             if run is None:
                 raise LookupError(f"run {run_id!r} not found; cannot write checkpoint")
-            if run.fencing_generation != expected_generation:
-                return None  # caller has been reclaimed
+            if run.fencing_generation != expected_generation or run.status in RUN_TERMINAL_STATUSES:
+                return None  # caller has been reclaimed or run already terminated
             session.add(
                 Checkpoint(
                     id=checkpoint_id,
@@ -732,12 +790,10 @@ class SQLiteStorage:
                 raise LookupError(f"checkpoint {checkpoint_id!r} not found")
             if checkpoint.run_id != source_run_id:
                 raise StorageError(
-                    f"checkpoint {checkpoint_id!r} does not belong to run "
-                    f"{source_run_id!r} (belongs to {checkpoint.run_id!r})",
+                    f"checkpoint {checkpoint_id!r} does not belong to run {source_run_id!r}",
                     details={
                         "checkpoint_id": checkpoint_id,
                         "expected_run_id": source_run_id,
-                        "actual_run_id": checkpoint.run_id,
                     },
                 )
 
@@ -801,6 +857,34 @@ class SQLiteStorage:
                         status=src_step.status,
                         started_at=src_step.started_at,
                         finished_at=src_step.finished_at,
+                    )
+                )
+
+            # 4b) Clone ToolInvocation rows up to after_step_seq, re-keying
+            # idempotency_key from `{source_run_id}:...` to `{new_run_id}:...`
+            # so replayed runs short-circuit cached side-effecting tools instead
+            # of re-executing them live.
+            inv_result = await session.execute(
+                select(ToolInvocation).where(
+                    ToolInvocation.run_id == source_run_id,
+                    ToolInvocation.step_seq <= after_step_seq,
+                )
+            )
+            prefix = f"{source_run_id}:"
+            for src_inv in inv_result.scalars().all():
+                if src_inv.idempotency_key.startswith(prefix):
+                    cloned_key = f"{new_run_id}:{src_inv.idempotency_key[len(prefix) :]}"
+                else:
+                    cloned_key = f"{new_run_id}:{src_inv.args_hash}"
+                session.add(
+                    ToolInvocation(
+                        idempotency_key=cloned_key,
+                        run_id=new_run_id,
+                        step_seq=src_inv.step_seq,
+                        tool_name=src_inv.tool_name,
+                        args_hash=src_inv.args_hash,
+                        result_json=src_inv.result_json,
+                        created_at=src_inv.created_at,
                     )
                 )
 
@@ -882,6 +966,14 @@ class SQLiteStorage:
             session.add(new_row)
             await session.commit()
             return SagaRow.model_validate(new_row, from_attributes=True)
+
+    async def get_saga_for_run(self, *, run_id: str) -> SagaRow | None:
+        async with self._session() as session:
+            result = await session.execute(select(Saga).where(Saga.run_id == run_id).limit(1))
+            row = result.scalar_one_or_none()
+            if row is None:
+                return None
+            return SagaRow.model_validate(row, from_attributes=True)
 
     async def get_saga(self, saga_id: str) -> SagaRow | None:
         async with self._session() as session:
@@ -1071,6 +1163,12 @@ class SQLiteStorage:
                     .values(status=RunStatus.requires_action)
                 ),
             )
+            if result.rowcount == 1:
+                await session.execute(
+                    update(Worker)
+                    .where(Worker.current_run_id == run_id)
+                    .values(current_run_id=None)
+                )
             await session.commit()
             return result.rowcount == 1
 
@@ -1166,19 +1264,23 @@ class SQLiteStorage:
     # ---------------- Retention ----------------
 
     async def purge_before(self, *, before: datetime, dry_run: bool = False) -> PurgeResult:
+        # Normalize non-UTC timezone-aware cutoffs to UTC before SQLite stores
+        # / compares them as naive UTC timestamps (SQLite strips tzinfo without
+        # converting offsets, which would otherwise silently purge fresh rows).
+        utc_before = before.astimezone(UTC).replace(tzinfo=None) if before.tzinfo else before
+        chunk_size = 500
         async with self._lock, self._session() as session:
             run_ids = list(
                 (
                     await session.execute(
                         select(Run.id).where(
                             Run.status.in_(RUN_TERMINAL_STATUSES),
-                            Run.finished_at < before,
+                            Run.finished_at < utc_before,
                         )
                     )
                 ).scalars()
             )
             if not run_ids:
-                await session.rollback()
                 return PurgeResult(
                     runs=0,
                     events=0,
@@ -1189,78 +1291,159 @@ class SQLiteStorage:
                     compensations=0,
                     interrupts=0,
                 )
-            saga_ids = select(Saga.id).where(Saga.run_id.in_(run_ids))
-            compensations = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Compensation)
-                    .where(Compensation.saga_id.in_(saga_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            sagas = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Saga)
-                    .where(Saga.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            interrupts = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Interrupt)
-                    .where(Interrupt.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            events = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Event)
-                    .where(Event.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            checkpoints = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Checkpoint)
-                    .where(Checkpoint.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            tool_invocations = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(ToolInvocation)
-                    .where(ToolInvocation.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            steps = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Step)
-                    .where(Step.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            result = PurgeResult(
-                runs=len(run_ids),
-                events=events.rowcount or 0,
-                steps=steps.rowcount or 0,
-                checkpoints=checkpoints.rowcount or 0,
-                tool_invocations=tool_invocations.rowcount or 0,
-                sagas=sagas.rowcount or 0,
-                compensations=compensations.rowcount or 0,
-                interrupts=interrupts.rowcount or 0,
-            )
-            if dry_run:
-                await session.rollback()
-            else:
+            counts = {
+                "events": 0,
+                "steps": 0,
+                "checkpoints": 0,
+                "tool_invocations": 0,
+                "sagas": 0,
+                "compensations": 0,
+                "interrupts": 0,
+            }
+            for i in range(0, len(run_ids), chunk_size):
+                chunk = run_ids[i : i + chunk_size]
+                saga_ids = select(Saga.id).where(Saga.run_id.in_(chunk))
+                if dry_run:
+                    counts["compensations"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Compensation)
+                                .where(Compensation.saga_id.in_(saga_ids))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["sagas"] += int(
+                        (
+                            await session.execute(
+                                select(func.count()).select_from(Saga).where(Saga.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["interrupts"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Interrupt)
+                                .where(Interrupt.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["events"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Event)
+                                .where(Event.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["checkpoints"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Checkpoint)
+                                .where(Checkpoint.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["tool_invocations"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(ToolInvocation)
+                                .where(ToolInvocation.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["steps"] += int(
+                        (
+                            await session.execute(
+                                select(func.count()).select_from(Step).where(Step.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                else:
+                    counts["compensations"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Compensation)
+                                .where(Compensation.saga_id.in_(saga_ids))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["sagas"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Saga)
+                                .where(Saga.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["interrupts"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Interrupt)
+                                .where(Interrupt.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["events"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Event)
+                                .where(Event.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["checkpoints"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Checkpoint)
+                                .where(Checkpoint.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["tool_invocations"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(ToolInvocation)
+                                .where(ToolInvocation.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["steps"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Step)
+                                .where(Step.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+            if not dry_run:
                 await session.commit()
-            return result
+            return PurgeResult(runs=len(run_ids), **counts)
 
     async def delete_messages(self, *, thread_id: str, dry_run: bool = False) -> int:
         async with self._lock, self._session() as session:
@@ -1311,16 +1494,22 @@ class SQLiteStorage:
             await session.commit()
             return generation
 
-    async def heartbeat_worker(self, *, worker_id: str) -> bool:
+    async def heartbeat_worker(
+        self, *, worker_id: str, expected_generation: int | None = None
+    ) -> bool:
         async with self._lock, self._session() as session:
+            where_clauses = [Worker.id == worker_id]
+            if expected_generation is not None:
+                where_clauses.append(Worker.fencing_generation == expected_generation)
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(
                     update(Worker)
-                    .where(Worker.id == worker_id)
+                    .where(*where_clauses)
                     # ``status`` is restored alongside the timestamp so a worker
-                    # falsely reaped after a stall can recover; see the Postgres
-                    # implementation for the full rationale.
+                    # falsely reaped after a stall can recover, while an
+                    # operator-killed worker (bumped fencing_generation) cannot
+                    # resurrect itself.
                     .values(last_heartbeat_at=datetime.now(tz=UTC), status="running")
                 ),
             )
@@ -1376,7 +1565,7 @@ class SQLiteStorage:
                     await session.execute(
                         select(Run).where(
                             Run.claimed_by_worker == worker_id,
-                            Run.status.in_(RUN_NON_TERMINAL_STATUSES),
+                            Run.status.in_((RunStatus.running, RunStatus.cancelling)),
                         )
                     )
                 )

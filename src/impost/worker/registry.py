@@ -73,12 +73,22 @@ class AgentRegistry:
     def from_yaml(cls, path: Path) -> AgentRegistry:
         registry = cls()
         doc = yaml.safe_load(path.read_text()) or {}
-        for entry in doc.get("agents", []):
+        if not isinstance(doc, dict):
+            raise ValueError(f"impost config {path} must be a YAML mapping")
+        for entry in doc.get("agents") or []:
             spec = AgentSpec.model_validate(entry)
             module_path, factory_name = spec.entry_point.split(":", 1)
+            if not module_path or not factory_name:
+                raise ValueError(
+                    f"entry_point must be 'module.path:factory_name', got {spec.entry_point!r}"
+                )
             module = importlib.import_module(module_path)
             factory = getattr(module, factory_name)
-            registry._cache[(spec.name, spec.version)] = LoadedAgent(spec=spec, factory=factory)
+            if not callable(factory):
+                raise TypeError(
+                    f"agent entry_point {spec.entry_point!r} resolved to non-callable {factory!r}"
+                )
+            registry.register(spec, factory)
         return registry
 
     def register(self, spec: AgentSpec, factory: Callable[..., Any]) -> None:

@@ -11,12 +11,13 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from impost.storage.factory import normalize_async_dsn
 from impost.storage.models import Base
 
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Allow ALEMBIC_DB_URL env var to override alembic.ini's sqlalchemy.url.
 # Useful for running autogenerate / upgrade against SQLite during development
@@ -33,7 +34,13 @@ if env_db_url := os.environ.get("ALEMBIC_DB_URL"):
             "impost: ignoring ALEMBIC_DB_URL because --dsn/IMPOST_DSN was given explicitly"
         )
     else:
-        config.set_main_option("sqlalchemy.url", env_db_url)
+        config.attributes["sqlalchemy.url"] = normalize_async_dsn(env_db_url)
+
+
+def _resolved_url() -> str:
+    raw = config.attributes.get("sqlalchemy.url") or config.get_main_option("sqlalchemy.url") or ""
+    return normalize_async_dsn(str(raw))
+
 
 target_metadata = Base.metadata
 
@@ -45,8 +52,10 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_migrations_online() -> None:
+    section = dict(config.get_section(config.config_ini_section, {}))
+    section["sqlalchemy.url"] = _resolved_url()
     connectable = async_engine_from_config(
-        config.get_section(config.config_ini_section, {}),
+        section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
@@ -56,7 +65,11 @@ async def run_migrations_online() -> None:
 
 
 if context.is_offline_mode():
-    context.configure(url=config.get_main_option("sqlalchemy.url"), target_metadata=target_metadata)
+    context.configure(
+        url=_resolved_url(),
+        target_metadata=target_metadata,
+        literal_binds=True,
+    )
     with context.begin_transaction():
         context.run_migrations()
 else:

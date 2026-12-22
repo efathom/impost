@@ -89,11 +89,17 @@ class PostgresStorage:
     """
 
     def __init__(self, dsn: str) -> None:
+        if dsn.startswith("postgres://"):
+            dsn = "postgresql+asyncpg://" + dsn[len("postgres://") :]
+        elif dsn.startswith("postgresql://"):
+            dsn = "postgresql+asyncpg://" + dsn[len("postgresql://") :]
         self._dsn = dsn
         self._engine: AsyncEngine | None = None
         self._sessionmaker: async_sessionmaker[AsyncSession] | None = None
 
     async def initialize(self) -> None:
+        if self._engine is not None:
+            return
         self._engine = create_async_engine(self._dsn, future=True, pool_pre_ping=True)
         self._sessionmaker = async_sessionmaker(self._engine, expire_on_commit=False)
 
@@ -101,6 +107,7 @@ class PostgresStorage:
         if self._engine is not None:
             await self._engine.dispose()
             self._engine = None
+        self._sessionmaker = None
 
     def _session(self) -> AsyncSession:
         if self._sessionmaker is None:
@@ -128,7 +135,13 @@ class PostgresStorage:
                 registered_at=datetime.now(tz=UTC),
             )
             session.add(row)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                raise StorageError(
+                    f"create_agent failed: conflict on id={id!r} or ({name!r}, {version!r})",
+                    details={"cause": str(exc.orig)},
+                ) from exc
             return AgentRow.model_validate(row, from_attributes=True)
 
     async def get_agent(self, agent_id: str) -> AgentRow | None:
@@ -140,7 +153,9 @@ class PostgresStorage:
 
     async def list_agents(self) -> list[AgentRow]:
         async with self._session() as session:
-            result = await session.execute(select(Agent))
+            result = await session.execute(
+                select(Agent).where(Agent.deleted_at.is_(None)).order_by(Agent.registered_at.asc())
+            )
             return [
                 AgentRow.model_validate(r, from_attributes=True) for r in result.scalars().all()
             ]
@@ -257,10 +272,15 @@ class PostgresStorage:
 
     # ---------------- Runs ----------------
 
-    async def _get_run_by_idempotency_key(self, idempotency_key: str) -> RunRow | None:
+    async def _get_run_by_idempotency_key(
+        self, thread_id: str, idempotency_key: str
+    ) -> RunRow | None:
         async with self._session() as session:
             result = await session.execute(
-                select(Run).where(Run.idempotency_key == idempotency_key)
+                select(Run).where(
+                    Run.thread_id == thread_id,
+                    Run.idempotency_key == idempotency_key,
+                )
             )
             row = result.scalar_one_or_none()
             if row is None:
@@ -279,8 +299,10 @@ class PostgresStorage:
         model: str | None = None,
         temperature: float | None = None,
     ) -> RunRow:
+        if idempotency_key == "":
+            raise StorageError("idempotency_key must not be empty")
         if idempotency_key is not None:
-            existing = await self._get_run_by_idempotency_key(idempotency_key)
+            existing = await self._get_run_by_idempotency_key(thread_id, idempotency_key)
             if existing is not None:
                 return existing
         async with self._session() as session:
@@ -312,7 +334,7 @@ class PostgresStorage:
                 if idempotency_key is not None:
                     # Concurrent create won the race — return its row instead
                     # of surfacing the unique-constraint violation.
-                    winner = await self._get_run_by_idempotency_key(idempotency_key)
+                    winner = await self._get_run_by_idempotency_key(thread_id, idempotency_key)
                     if winner is not None:
                         return winner
                 # FK violation when thread_id / agent_id does not name a
@@ -426,13 +448,22 @@ class PostgresStorage:
             )
             return run
 
+    async def ping(self) -> None:
+        """Cheap connectivity check (`SELECT 1`) for readiness probes."""
+        async with self._session() as session:
+            await session.execute(text("SELECT 1"))
+
     async def heartbeat_run(self, *, run_id: str, expected_generation: int) -> bool:
         async with self._session() as session:
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(
                     update(Run)
-                    .where(Run.id == run_id, Run.fencing_generation == expected_generation)
+                    .where(
+                        Run.id == run_id,
+                        Run.fencing_generation == expected_generation,
+                        Run.status == RunStatus.running,
+                    )
                     .values(last_heartbeat_at=func.now())
                 ),
             )
@@ -447,11 +478,15 @@ class PostgresStorage:
                 "CursorResult[Any]",
                 await session.execute(
                     update(Run)
-                    .where(Run.id == run_id, Run.fencing_generation == expected_generation)
+                    .where(
+                        Run.id == run_id,
+                        Run.fencing_generation == expected_generation,
+                        Run.status == RunStatus.running,
+                    )
                     .values(
                         status=RunStatus.completed,
                         result_json=result,
-                        finished_at=datetime.now(tz=UTC),
+                        finished_at=func.now(),
                         claimed_by_worker=None,
                     )
                 ),
@@ -478,11 +513,15 @@ class PostgresStorage:
                 "CursorResult[Any]",
                 await session.execute(
                     update(Run)
-                    .where(Run.id == run_id, Run.fencing_generation == expected_generation)
+                    .where(
+                        Run.id == run_id,
+                        Run.fencing_generation == expected_generation,
+                        Run.status == RunStatus.running,
+                    )
                     .values(
                         status=RunStatus.failed,
                         error_json=error,
-                        finished_at=datetime.now(tz=UTC),
+                        finished_at=func.now(),
                         claimed_by_worker=None,
                     )
                 ),
@@ -520,21 +559,21 @@ class PostgresStorage:
 
     async def reclaim_run(self, *, run_id: str) -> None:
         async with self._session() as session, session.begin():
-            run = await session.get(Run, run_id)
+            # Lock the run row FOR UPDATE so READ COMMITTED cannot resurrect
+            # a run that transitioned to completed/failed/cancelled concurrently.
+            run = (
+                await session.execute(select(Run).where(Run.id == run_id).with_for_update())
+            ).scalar_one_or_none()
             if run is None:
                 raise LookupError(f"run {run_id!r} not found; cannot reclaim")
             if run.status != RunStatus.running:
-                return  # Run transitioned to terminal state during the scan window.
-            worker_id = run.claimed_by_worker
+                return  # Run transitioned to terminal/paused state during the scan window.
             run.status = RunStatus.queued
             run.fencing_generation = run.fencing_generation + 1
             run.claimed_by_worker = None
-            if worker_id is not None:
-                await session.execute(
-                    update(Worker)
-                    .where(Worker.id == worker_id, Worker.current_run_id == run_id)
-                    .values(current_run_id=None)
-                )
+            await session.execute(
+                update(Worker).where(Worker.current_run_id == run_id).values(current_run_id=None)
+            )
 
     async def cancel_run(self, *, run_id: str) -> bool:
         """Force-cancel a non-terminal run via a single status-guarded UPDATE.
@@ -565,14 +604,14 @@ class PostgresStorage:
                         status=RunStatus.cancelled,
                         fencing_generation=Run.fencing_generation + 1,
                         claimed_by_worker=None,
-                        finished_at=datetime.now(tz=UTC),
+                        finished_at=func.now(),
                     )
                 ),
             )
-            if result.rowcount == 1 and run.claimed_by_worker is not None:
+            if result.rowcount == 1:
                 await session.execute(
                     update(Worker)
-                    .where(Worker.id == run.claimed_by_worker, Worker.current_run_id == run_id)
+                    .where(Worker.current_run_id == run_id)
                     .values(current_run_id=None)
                 )
             return result.rowcount == 1
@@ -677,6 +716,23 @@ class PostgresStorage:
                 return None
             return StepRow.model_validate(row, from_attributes=True)
 
+    async def get_completed_step_at_position(self, *, run_id: str, position: int) -> StepRow | None:
+        """Return the 1-indexed Nth completed step for ``run_id`` ordered by seq ASC."""
+        if position < 1:
+            return None
+        async with self._session() as session:
+            result = await session.execute(
+                select(Step)
+                .where(Step.run_id == run_id, Step.status == "completed")
+                .order_by(Step.seq.asc())
+                .offset(position - 1)
+                .limit(1)
+            )
+            row = result.scalar_one_or_none()
+            if row is None:
+                return None
+            return StepRow.model_validate(row, from_attributes=True)
+
     async def count_completed_steps(self, *, run_id: str) -> int:
         async with self._session() as session:
             result = await session.execute(
@@ -735,11 +791,13 @@ class PostgresStorage:
     ) -> str | None:
         checkpoint_id = str(uuid4())
         async with self._session() as session, session.begin():
-            run = await session.get(Run, run_id)
+            run = (
+                await session.execute(select(Run).where(Run.id == run_id).with_for_update())
+            ).scalar_one_or_none()
             if run is None:
                 raise LookupError(f"run {run_id!r} not found; cannot write checkpoint")
-            if run.fencing_generation != expected_generation:
-                return None  # caller has been reclaimed
+            if run.fencing_generation != expected_generation or run.status in RUN_TERMINAL_STATUSES:
+                return None  # caller has been reclaimed or run already terminated
             session.add(
                 Checkpoint(
                     id=checkpoint_id,
@@ -784,12 +842,10 @@ class PostgresStorage:
                 raise LookupError(f"checkpoint {checkpoint_id!r} not found")
             if checkpoint.run_id != source_run_id:
                 raise StorageError(
-                    f"checkpoint {checkpoint_id!r} does not belong to run "
-                    f"{source_run_id!r} (belongs to {checkpoint.run_id!r})",
+                    f"checkpoint {checkpoint_id!r} does not belong to run {source_run_id!r}",
                     details={
                         "checkpoint_id": checkpoint_id,
                         "expected_run_id": source_run_id,
-                        "actual_run_id": checkpoint.run_id,
                     },
                 )
 
@@ -856,6 +912,34 @@ class PostgresStorage:
                     )
                 )
 
+            # 4b) Clone ToolInvocation rows up to after_step_seq, re-keying
+            # idempotency_key from `{source_run_id}:...` to `{new_run_id}:...`
+            # so replayed runs short-circuit cached side-effecting tools instead
+            # of re-executing them live.
+            inv_result = await session.execute(
+                select(ToolInvocation).where(
+                    ToolInvocation.run_id == source_run_id,
+                    ToolInvocation.step_seq <= after_step_seq,
+                )
+            )
+            prefix = f"{source_run_id}:"
+            for src_inv in inv_result.scalars().all():
+                if src_inv.idempotency_key.startswith(prefix):
+                    cloned_key = f"{new_run_id}:{src_inv.idempotency_key[len(prefix) :]}"
+                else:
+                    cloned_key = f"{new_run_id}:{src_inv.args_hash}"
+                session.add(
+                    ToolInvocation(
+                        idempotency_key=cloned_key,
+                        run_id=new_run_id,
+                        step_seq=src_inv.step_seq,
+                        tool_name=src_inv.tool_name,
+                        args_hash=src_inv.args_hash,
+                        result_json=src_inv.result_json,
+                        created_at=src_inv.created_at,
+                    )
+                )
+
             # 5) Clone the checkpoint onto the new run + point new_run at it.
             new_checkpoint_id = str(uuid4())
             session.add(
@@ -891,6 +975,10 @@ class PostgresStorage:
         result: dict[str, Any],
     ) -> None:
         async with self._session() as session, session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                {"k": f"tool_inv:{idempotency_key}"},
+            )
             existing = await session.get(ToolInvocation, idempotency_key)
             if existing is not None:
                 # Idempotent on identical re-insertion; conflict on divergent result.
@@ -940,6 +1028,14 @@ class PostgresStorage:
         # session.begin() commits on context exit; return the validated row.
         return SagaRow.model_validate(new_row, from_attributes=True)
 
+    async def get_saga_for_run(self, *, run_id: str) -> SagaRow | None:
+        async with self._session() as session:
+            result = await session.execute(select(Saga).where(Saga.run_id == run_id).limit(1))
+            row = result.scalar_one_or_none()
+            if row is None:
+                return None
+            return SagaRow.model_validate(row, from_attributes=True)
+
     async def get_saga(self, saga_id: str) -> SagaRow | None:
         async with self._session() as session:
             row = await session.get(Saga, saga_id)
@@ -956,6 +1052,10 @@ class PostgresStorage:
         args: dict[str, Any],
     ) -> None:
         async with self._session() as session, session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                {"k": f"comp:{saga_id}:{step_seq}"},
+            )
             existing = await session.get(Compensation, (saga_id, step_seq))
             if existing is not None:
                 if existing.compensator != compensator or existing.args_json != args:
@@ -1025,7 +1125,16 @@ class PostgresStorage:
 
     async def reset_compensation(self, *, saga_id: str, step_seq: int) -> None:
         async with self._session() as session, session.begin():
-            row = await session.get(Compensation, (saga_id, step_seq))
+            row = (
+                await session.execute(
+                    select(Compensation)
+                    .where(
+                        Compensation.saga_id == saga_id,
+                        Compensation.step_seq == step_seq,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
             if row is None:
                 raise LookupError(
                     f"compensation not found: saga_id={saga_id!r} step_seq={step_seq}"
@@ -1044,16 +1153,20 @@ class PostgresStorage:
 
     async def request_compensation(self, *, saga_id: str) -> int:
         async with self._session() as session, session.begin():
-            saga = await session.get(Saga, saga_id)
+            saga = (
+                await session.execute(select(Saga).where(Saga.id == saga_id).with_for_update())
+            ).scalar_one_or_none()
             if saga is None:
                 raise LookupError(f"saga {saga_id!r} not found")
             rows = (
                 (
                     await session.execute(
-                        select(Compensation).where(
+                        select(Compensation)
+                        .where(
                             Compensation.saga_id == saga_id,
                             Compensation.status == "failed",
                         )
+                        .with_for_update()
                     )
                 )
                 .scalars()
@@ -1122,6 +1235,12 @@ class PostgresStorage:
                     .values(status=RunStatus.requires_action)
                 ),
             )
+            if result.rowcount == 1:
+                await session.execute(
+                    update(Worker)
+                    .where(Worker.current_run_id == run_id)
+                    .values(current_run_id=None)
+                )
             await session.commit()
             return result.rowcount == 1
 
@@ -1220,6 +1339,7 @@ class PostgresStorage:
     # ---------------- Retention ----------------
 
     async def purge_before(self, *, before: datetime, dry_run: bool = False) -> PurgeResult:
+        chunk_size = 500
         async with self._session() as session:
             run_ids = list(
                 (
@@ -1232,7 +1352,6 @@ class PostgresStorage:
                 ).scalars()
             )
             if not run_ids:
-                await session.rollback()
                 return PurgeResult(
                     runs=0,
                     events=0,
@@ -1243,80 +1362,161 @@ class PostgresStorage:
                     compensations=0,
                     interrupts=0,
                 )
-            # Children-of-sagas first (FK: compensations.saga_id -> sagas.id),
-            # then the run-scoped tables. All keyed off the run-id set.
-            saga_ids = select(Saga.id).where(Saga.run_id.in_(run_ids))
-            compensations = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Compensation)
-                    .where(Compensation.saga_id.in_(saga_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            sagas = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Saga)
-                    .where(Saga.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            interrupts = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Interrupt)
-                    .where(Interrupt.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            events = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Event)
-                    .where(Event.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            checkpoints = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Checkpoint)
-                    .where(Checkpoint.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            tool_invocations = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(ToolInvocation)
-                    .where(ToolInvocation.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            steps = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(Step)
-                    .where(Step.run_id.in_(run_ids))
-                    .execution_options(synchronize_session=False)
-                ),
-            )
-            result = PurgeResult(
-                runs=len(run_ids),
-                events=events.rowcount or 0,
-                steps=steps.rowcount or 0,
-                checkpoints=checkpoints.rowcount or 0,
-                tool_invocations=tool_invocations.rowcount or 0,
-                sagas=sagas.rowcount or 0,
-                compensations=compensations.rowcount or 0,
-                interrupts=interrupts.rowcount or 0,
-            )
-            if dry_run:
-                await session.rollback()
-            else:
+
+            counts = {
+                "events": 0,
+                "steps": 0,
+                "checkpoints": 0,
+                "tool_invocations": 0,
+                "sagas": 0,
+                "compensations": 0,
+                "interrupts": 0,
+            }
+            for i in range(0, len(run_ids), chunk_size):
+                chunk = run_ids[i : i + chunk_size]
+                saga_ids = select(Saga.id).where(Saga.run_id.in_(chunk))
+                if dry_run:
+                    # Count without acquiring DELETE row locks or generating WAL.
+                    counts["compensations"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Compensation)
+                                .where(Compensation.saga_id.in_(saga_ids))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["sagas"] += int(
+                        (
+                            await session.execute(
+                                select(func.count()).select_from(Saga).where(Saga.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["interrupts"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Interrupt)
+                                .where(Interrupt.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["events"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Event)
+                                .where(Event.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["checkpoints"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(Checkpoint)
+                                .where(Checkpoint.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["tool_invocations"] += int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(ToolInvocation)
+                                .where(ToolInvocation.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                    counts["steps"] += int(
+                        (
+                            await session.execute(
+                                select(func.count()).select_from(Step).where(Step.run_id.in_(chunk))
+                            )
+                        ).scalar_one()
+                    )
+                else:
+                    counts["compensations"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Compensation)
+                                .where(Compensation.saga_id.in_(saga_ids))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["sagas"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Saga)
+                                .where(Saga.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["interrupts"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Interrupt)
+                                .where(Interrupt.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["events"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Event)
+                                .where(Event.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["checkpoints"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Checkpoint)
+                                .where(Checkpoint.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["tool_invocations"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(ToolInvocation)
+                                .where(ToolInvocation.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+                    counts["steps"] += (
+                        cast(
+                            "CursorResult[Any]",
+                            await session.execute(
+                                delete(Step)
+                                .where(Step.run_id.in_(chunk))
+                                .execution_options(synchronize_session=False)
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+            if not dry_run:
                 await session.commit()
-            return result
+            return PurgeResult(runs=len(run_ids), **counts)
 
     async def delete_messages(self, *, thread_id: str, dry_run: bool = False) -> int:
         async with self._session() as session:
@@ -1370,19 +1570,22 @@ class PostgresStorage:
             await session.commit()
             return generation
 
-    async def heartbeat_worker(self, *, worker_id: str) -> bool:
+    async def heartbeat_worker(
+        self, *, worker_id: str, expected_generation: int | None = None
+    ) -> bool:
         async with self._session() as session:
+            where_clauses = [Worker.id == worker_id]
+            if expected_generation is not None:
+                where_clauses.append(Worker.fencing_generation == expected_generation)
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(
                     update(Worker)
-                    .where(Worker.id == worker_id)
+                    .where(*where_clauses)
                     # ``status`` is restored alongside the timestamp so a worker
-                    # that was falsely reaped (a stall past HEARTBEAT_TIMEOUT_S —
-                    # blocking call on the loop, GC pause, DB latency spike) can
-                    # recover. Without this it stays 'dead' forever and
-                    # claim_next_queued_run's status guard silently refuses every
-                    # claim for the life of the process.
+                    # falsely reaped after a stall can recover, while an
+                    # operator-killed worker (bumped fencing_generation) cannot
+                    # resurrect itself.
                     .values(last_heartbeat_at=func.now(), status="running")
                 ),
             )
@@ -1443,10 +1646,12 @@ class PostgresStorage:
             rows = (
                 (
                     await session.execute(
-                        select(Run).where(
+                        select(Run)
+                        .where(
                             Run.claimed_by_worker == worker_id,
-                            Run.status.in_(RUN_NON_TERMINAL_STATUSES),
+                            Run.status.in_((RunStatus.running, RunStatus.cancelling)),
                         )
+                        .with_for_update()
                     )
                 )
                 .scalars()
@@ -1533,7 +1738,7 @@ class PostgresStorage:
     ) -> PolicyRow:
         async with self._session() as session:
             row = (
-                await session.execute(select(Policy).where(Policy.name == name))
+                await session.execute(select(Policy).where(Policy.name == name).with_for_update())
             ).scalar_one_or_none()
             if row is None:
                 raise LookupError(f"policy {name!r} not found")
@@ -1572,7 +1777,7 @@ class PostgresStorage:
     async def delete_policy(self, *, name: str, actor: str) -> None:
         async with self._session() as session:
             row = (
-                await session.execute(select(Policy).where(Policy.name == name))
+                await session.execute(select(Policy).where(Policy.name == name).with_for_update())
             ).scalar_one_or_none()
             if row is None:
                 raise LookupError(f"policy {name!r} not found")
@@ -1651,23 +1856,30 @@ class PostgresStorage:
             while not stop.is_set():
                 try:
                     if conn is None:
-                        # Inside the guard: a coordinator polling while
-                        # Postgres restarts must retry, not die. With the
-                        # connect() outside, a transient outage propagated out
-                        # of this generator and killed the standby — the
-                        # opposite of the hot-standby behaviour promised above.
+                        # AUTOCOMMIT avoids leaving the long-lived lease
+                        # session permanently `idle in transaction` (which
+                        # blocks VACUUM and triggers idle_in_transaction kills).
                         conn = await self._engine.connect()
+                        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
                         held = False
                     if held:
-                        # Already leader: re-validate the session still holds
-                        # the lock rather than assuming it. Postgres releases
-                        # session advisory locks with the connection, so a
-                        # dropped connection silently hands leadership to a
-                        # standby; without this probe the old leader would
-                        # keep reaping forever and the "single leader"
-                        # guarantee would not hold.
-                        await conn.execute(text("SELECT 1"))
-                        acquired = True
+                        # Verify this session still actually holds an advisory
+                        # lock rather than relying on a bare `SELECT 1` (which
+                        # passes even after pg_advisory_unlock_all() or proxy
+                        # session reassignment).
+                        acquired = bool(
+                            (
+                                await conn.execute(
+                                    text(
+                                        "SELECT EXISTS ("
+                                        "SELECT 1 FROM pg_locks "
+                                        "WHERE locktype = 'advisory' "
+                                        "AND pid = pg_backend_pid() "
+                                        "AND granted)"
+                                    )
+                                )
+                            ).scalar()
+                        )
                     else:
                         acquired = cast(
                             bool,
@@ -1681,13 +1893,14 @@ class PostgresStorage:
                             ).scalar(),
                         )
                 except Exception:  # noqa: BLE001
-                    # The dedicated connection died (server restart, LB idle
-                    # timeout, partition) or could not be established. Drop it
-                    # and retry on a fresh connection next loop. If we were the
-                    # leader, the lock went with the connection — fall back to
-                    # standby so we re-acquire explicitly rather than assuming.
                     _LOG.warning("coordinator_lease_connection_dropped", was_leader=held)
                     if conn is not None:
+                        # Invalidate the connection rather than returning it to
+                        # the pool: ROLLBACK does NOT release session-level
+                        # advisory locks, so returning a still-live connection
+                        # that held the lock would deadlock election cluster-wide.
+                        with contextlib.suppress(Exception):
+                            await conn.invalidate()
                         with contextlib.suppress(Exception):
                             await conn.close()
                     conn = None
@@ -1702,212 +1915,155 @@ class PostgresStorage:
                     await asyncio.wait_for(stop.wait(), timeout=COORDINATOR_POLL_S)
         finally:
             if conn is not None:
-                # Connection may already be dead — best-effort release.
-                with contextlib.suppress(Exception):
-                    await conn.execute(
-                        text("SELECT pg_advisory_unlock(hashtext('impost:coordinator'))")
-                    )
-                with contextlib.suppress(Exception):
+                unlocked = not held
+                if held:
+                    try:
+                        await asyncio.shield(
+                            conn.execute(
+                                text("SELECT pg_advisory_unlock(hashtext('impost:coordinator'))")
+                            )
+                        )
+                        unlocked = True
+                    except BaseException:
+                        unlocked = False
+                if not unlocked:
+                    with contextlib.suppress(BaseException):
+                        await conn.invalidate()
+                with contextlib.suppress(BaseException):
                     await conn.close()
 
     # ---------------- Scheduler wake-up signal ----------------
 
-    async def listen_for_run_enqueued(self, *, stop: asyncio.Event) -> AsyncIterator[str]:
-        """Yield run IDs as ``runs_queued`` NOTIFY arrivals are received.
+    async def _listen_channel(
+        self,
+        *,
+        channel: str,
+        stop: asyncio.Event,
+        idle_wake_s: float | None = None,
+        initial_wake: bool = False,
+    ) -> AsyncIterator[str]:
+        """Shared asyncpg LISTEN loop with leak-free cancellation and pool hygiene.
 
-        Holds a dedicated asyncpg connection for LISTEN — NOT a short pool
-        checkout, since LISTEN state lives on the connection across queries.
-        The trigger added by migration 0002 fires NOTIFY 'runs_queued' with
-        ``NEW.id`` as payload on every INSERT to runs where status='queued',
-        so the iterator wakes the claim loop within milliseconds of an
-        enqueue.
-
-        The iterator exits when ``stop.set()``. The raw connection is
-        released + the listener detached in a finally block — even on
-        cancellation. Behavioural verification waits on F-tranche e2e tests
-        with a real Postgres testcontainer; the code path is unit-tested
-        only via the Protocol signature (SQLite covers the polling
-        fallback).
+        - Cancels and awaits all inner waiter tasks even on ``CancelledError``.
+        - Shields ``remove_listener`` on teardown and invalidates the pooled
+          connection if unlistening fails, so stale ``LISTEN`` callbacks never
+          leak back into SQLAlchemy's connection pool.
+        - Detects connection termination via ``add_termination_listener`` so
+          dropped TCP connections raise and trigger caller reconnection instead
+          of hanging indefinitely.
         """
         if self._engine is None:
             raise RuntimeError("PostgresStorage not initialized")
 
-        # Get the raw asyncpg connection for LISTEN — SQLAlchemy wraps it.
         raw_conn = await self._engine.raw_connection()
-        # Bounded queue: a NOTIFY storm that outpaces the claim loop can't
-        # grow memory without bound. Dropped payloads are recoverable —
-        # claim_next drains ALL queued runs on each wake, so the next
-        # notification re-discovers any rows whose payload we dropped.
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=_NOTIFY_QUEUE_MAXSIZE)
+        terminated = asyncio.Event()
 
         def _on_notify(_connection: Any, _pid: int, _channel: str, payload: str) -> None:
-            # asyncpg invokes this from its listener loop; enqueue without
-            # blocking. On overflow we drop the payload — see queue comment.
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(payload)
 
-        # SQLAlchemy 2.x async raw_connection exposes the actual asyncpg
-        # connection via ``.driver_connection``. If that path moves in a
-        # future SQLAlchemy release the iterator will fail loudly — better
-        # than silent fallback. Typed Any because the asyncpg API is not
-        # statically declared on the SQLAlchemy proxy.
+        def _on_terminate(_connection: Any) -> None:
+            terminated.set()
+
         asyncpg_conn: Any = raw_conn.driver_connection
         if asyncpg_conn is None:
             raw_conn.close()
             raise RuntimeError(
-                "PostgresStorage.listen_for_run_enqueued requires asyncpg "
+                f"PostgresStorage LISTEN on {channel!r} requires asyncpg "
                 "driver — raw connection has no driver_connection"
             )
+        removed = False
         try:
-            await asyncpg_conn.add_listener("runs_queued", _on_notify)
+            if hasattr(asyncpg_conn, "add_termination_listener"):
+                asyncpg_conn.add_termination_listener(_on_terminate)
+            await asyncpg_conn.add_listener(channel, _on_notify)
             try:
+                if initial_wake and not stop.is_set():
+                    yield ""
                 while not stop.is_set():
-                    # Race: queue.get() vs stop.wait() — wake on whichever fires.
+                    if terminated.is_set():
+                        raise ConnectionError(f"Postgres LISTEN connection dropped for {channel!r}")
                     get_task: asyncio.Task[str] = asyncio.create_task(queue.get())
                     stop_task: asyncio.Task[bool] = asyncio.create_task(stop.wait())
-                    done, pending = await asyncio.wait(
-                        {get_task, stop_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                    term_task: asyncio.Task[bool] = asyncio.create_task(terminated.wait())
+                    waiters: set[asyncio.Task[Any]] = {get_task, stop_task, term_task}
+                    wake_task: asyncio.Task[None] | None = None
+                    if idle_wake_s is not None:
+                        wake_task = asyncio.create_task(asyncio.sleep(idle_wake_s))
+                        waiters.add(wake_task)
+                    try:
+                        done, pending = await asyncio.wait(
+                            waiters,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        for t in waiters:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*waiters, return_exceptions=True)
+                        raise
                     for t in pending:
                         t.cancel()
-                    # Await cancelled tasks so their CancelledError is consumed
-                    # here — otherwise asyncio logs "Task was destroyed but
-                    # it is pending!" warnings under cancellation pressure.
                     if pending:
                         await asyncio.gather(*pending, return_exceptions=True)
                     if stop_task in done:
                         break
+                    if term_task in done:
+                        raise ConnectionError(f"Postgres LISTEN connection dropped for {channel!r}")
                     if get_task in done:
                         yield get_task.result()
+                    else:
+                        yield ""
             finally:
                 try:
-                    await asyncpg_conn.remove_listener("runs_queued", _on_notify)
-                except Exception:  # noqa: BLE001
-                    _LOG.warning("notify_remove_listener_failed")
+                    await asyncio.shield(asyncpg_conn.remove_listener(channel, _on_notify))
+                    removed = True
+                except BaseException:
+                    _LOG.warning("notify_remove_listener_failed", channel=channel)
+                if hasattr(asyncpg_conn, "remove_termination_listener"):
+                    with contextlib.suppress(BaseException):
+                        asyncpg_conn.remove_termination_listener(_on_terminate)
         finally:
-            # raw_connection().close() returns the proxied connection to the
-            # pool — it's a synchronous call on the PoolProxiedConnection.
-            raw_conn.close()
+            if not removed or terminated.is_set():
+                with contextlib.suppress(BaseException):
+                    raw_conn.invalidate()
+            with contextlib.suppress(BaseException):
+                raw_conn.close()
+
+    async def listen_for_run_enqueued(self, *, stop: asyncio.Event) -> AsyncIterator[str]:
+        """Yield run IDs as ``runs_queued`` NOTIFY arrivals are received.
+
+        Emits an immediate wake after registering LISTEN (closing the startup
+        lost-wakeup race) plus a periodic 5s idle wake so no queued run can ever
+        stall indefinitely.
+        """
+        async for signal in self._listen_channel(
+            channel="runs_queued",
+            stop=stop,
+            idle_wake_s=5.0,
+            initial_wake=True,
+        ):
+            yield signal
 
     async def listen_for_run_events(
         self, *, run_id: str, stop: asyncio.Event
     ) -> AsyncIterator[str]:
-        """Yield on new events for a run via the ``runs_events_<run_id>`` NOTIFY channel.
-
-        Same dedicated-connection LISTEN pattern as ``listen_for_run_enqueued``,
-        but on the per-run ``runs_events_<uuid>`` channel fired by migration
-        0007's trigger on every INSERT to ``events`` — so the SSE endpoint
-        wakes within ms of a new event instead of polling ``read_events``.
-
-        ALSO yields a sentinel ('') after ``_NOTIFY_IDLE_WAKE_S`` of silence.
-        A pure NOTIFY block would hang a stream for a run that is already
-        terminal and will never notify again; the sentinel lets the SSE
-        generator re-check run status and close.
-
-        The iterator exits when ``stop.set()``. The raw connection is released
-        + the listener detached in a finally block — even on cancellation.
-        """
-        if self._engine is None:
-            raise RuntimeError("PostgresStorage not initialized")
-
-        raw_conn = await self._engine.raw_connection()
-        channel = f"runs_events_{run_id}"
-        # Bounded queue — same rationale as listen_for_run_enqueued: dropped
-        # payloads are recoverable because the SSE generator re-reads the whole
-        # event log from its cursor on every wake.
-        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=_NOTIFY_QUEUE_MAXSIZE)
-
-        def _on_notify(_connection: Any, _pid: int, _channel: str, payload: str) -> None:
-            with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(payload)
-
-        asyncpg_conn: Any = raw_conn.driver_connection
-        if asyncpg_conn is None:
-            raw_conn.close()
-            raise RuntimeError(
-                "PostgresStorage.listen_for_run_events requires asyncpg "
-                "driver — raw connection has no driver_connection"
-            )
-        try:
-            await asyncpg_conn.add_listener(channel, _on_notify)
-            try:
-                while not stop.is_set():
-                    get_task: asyncio.Task[str] = asyncio.create_task(queue.get())
-                    stop_task: asyncio.Task[bool] = asyncio.create_task(stop.wait())
-                    wake_task: asyncio.Task[None] = asyncio.create_task(
-                        asyncio.sleep(_NOTIFY_IDLE_WAKE_S)
-                    )
-                    done, pending = await asyncio.wait(
-                        {get_task, stop_task, wake_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for t in pending:
-                        t.cancel()
-                    # Await cancelled tasks so their CancelledError is consumed
-                    # here — otherwise asyncio logs "Task was destroyed but it
-                    # is pending!" warnings under cancellation pressure.
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if stop_task in done:
-                        break
-                    if get_task in done:
-                        yield get_task.result()
-                    else:
-                        yield ""  # idle wake — caller re-checks run status
-            finally:
-                try:
-                    await asyncpg_conn.remove_listener(channel, _on_notify)
-                except Exception:  # noqa: BLE001
-                    _LOG.warning("notify_remove_listener_failed")
-        finally:
-            raw_conn.close()
+        """Yield on new events for a run via the ``runs_events_<run_id>`` NOTIFY channel."""
+        async for signal in self._listen_channel(
+            channel=f"runs_events_{run_id}",
+            stop=stop,
+            idle_wake_s=_NOTIFY_IDLE_WAKE_S,
+            initial_wake=True,
+        ):
+            yield signal
 
     async def listen_for_policy_changes(self, *, stop: asyncio.Event) -> AsyncIterator[str]:
-        """LISTEN on the global ``policies_changed`` channel (migration 0009).
-
-        One global channel rather than the per-run channels used elsewhere:
-        every API and worker process caches the whole compiled set, so every
-        host cares about every change.
-        """
-        if self._engine is None:
-            raise RuntimeError("PostgresStorage not initialized")
-        raw_conn = await self._engine.raw_connection()
-        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=_NOTIFY_QUEUE_MAXSIZE)
-
-        def _on_notify(_conn: Any, _pid: int, _channel: str, payload: str) -> None:
-            with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(payload)
-
-        asyncpg_conn: Any = raw_conn.driver_connection
-        if asyncpg_conn is None:
-            raw_conn.close()
-            raise RuntimeError(
-                "PostgresStorage.listen_for_policy_changes requires asyncpg "
-                "driver — raw connection has no driver_connection"
-            )
-        try:
-            await asyncpg_conn.add_listener("policies_changed", _on_notify)
-            try:
-                while not stop.is_set():
-                    get_task: asyncio.Task[str] = asyncio.create_task(queue.get())
-                    stop_task: asyncio.Task[bool] = asyncio.create_task(stop.wait())
-                    done, pending = await asyncio.wait(
-                        {get_task, stop_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for t in pending:
-                        t.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if stop_task in done:
-                        break
-                    if get_task in done:
-                        yield get_task.result()
-            finally:
-                try:
-                    await asyncpg_conn.remove_listener("policies_changed", _on_notify)
-                except Exception:  # noqa: BLE001
-                    _LOG.warning("notify_remove_listener_failed")
-        finally:
-            raw_conn.close()
+        """LISTEN on the global ``policies_changed`` channel (migration 0009)."""
+        async for signal in self._listen_channel(
+            channel="policies_changed",
+            stop=stop,
+            idle_wake_s=None,
+            initial_wake=False,
+        ):
+            yield signal

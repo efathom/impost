@@ -16,7 +16,7 @@ from uuid import uuid4
 import click
 
 from impost.errors import StorageError
-from impost.policy.registry import ENGINE_NAMES
+from impost.policy.registry import is_known_engine, known_engine_names
 from impost.policy.rules import parse_rule
 from impost.storage.factory import build_storage
 
@@ -34,10 +34,9 @@ def _actor() -> str:
 
 def _validate_source(engine: str, source: str) -> None:
     """Reject an unevaluatable policy before it reaches the database."""
-    if engine not in ENGINE_NAMES:
-        raise click.ClickException(
-            f"unknown policy engine {engine!r}; expected one of {sorted(ENGINE_NAMES)}"
-        )
+    if engine == "none" or not is_known_engine(engine):
+        valid = [name for name in known_engine_names() if name != "none"]
+        raise click.ClickException(f"unknown policy engine {engine!r}; expected one of {valid}")
     if engine != "impost-rules":
         return
     try:
@@ -314,6 +313,10 @@ def policy_test(
         parsed_attributes = json.loads(attributes) if attributes else {}
     except json.JSONDecodeError as exc:
         raise click.ClickException(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed_claims, dict):
+        raise click.ClickException("--claims must be a JSON object")
+    if not isinstance(parsed_attributes, dict):
+        raise click.ClickException("--attributes must be a JSON object")
 
     async def go() -> None:
         storage = build_storage(dsn)

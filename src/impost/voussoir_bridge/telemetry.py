@@ -23,6 +23,8 @@ from voussoir.observability.sink import ITelemetrySink
 from impost.voussoir_bridge.sink import RuntimeSink
 
 _LOG = structlog.get_logger(__name__)
+_MAX_PENDING_TASKS = 256
+_DEFAULT_DRAIN_TIMEOUT_S = 10.0
 
 
 class RuntimeMediatedTelemetrySink:
@@ -48,6 +50,14 @@ class RuntimeMediatedTelemetrySink:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            return
+        if len(self._pending) >= _MAX_PENDING_TASKS:
+            _LOG.warning(
+                "telemetry_dropped_backpressure",
+                run_id=self._sink.run_id,
+                kind=kind,
+                pending=len(self._pending),
+            )
             return
         task = loop.create_task(self._sink.append_event(kind=kind, payload=payload))
         self._pending.add(task)
@@ -105,18 +115,37 @@ class RuntimeMediatedTelemetrySink:
         """
         yield
 
-    async def drain(self) -> None:
-        """Await all pending fire-and-forget telemetry tasks.
+    async def drain(self, *, timeout_s: float = _DEFAULT_DRAIN_TIMEOUT_S) -> None:
+        """Await all pending fire-and-forget telemetry tasks up to ``timeout_s``.
 
-        Call before storage close to ensure last-step events have landed.
-        Exceptions from individual tasks are swallowed (already logged via
-        `_on_task_done`); returns when the set is empty or all tasks have
-        completed (success or exception).
+        Loops while ``_pending`` is non-empty so tasks scheduled during drain
+        are also flushed, bounded by a deadline so a degraded DB cannot hang
+        worker shutdown indefinitely.
         """
-        if not self._pending:
-            return
-        pending = list(self._pending)  # snapshot — _pending may shrink during gather
-        await asyncio.gather(*pending, return_exceptions=True)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while self._pending:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                _LOG.warning(
+                    "telemetry_drain_timed_out",
+                    run_id=self._sink.run_id,
+                    remaining_tasks=len(self._pending),
+                )
+                return
+            pending = list(self._pending)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                _LOG.warning(
+                    "telemetry_drain_timed_out",
+                    run_id=self._sink.run_id,
+                    remaining_tasks=len(self._pending),
+                )
+                return
 
     def _on_task_done(self, task: asyncio.Task[Any]) -> None:
         """Log telemetry-task exceptions instead of letting them disappear."""
