@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict
 
-from impost.api.auth import CurrentPrincipal, is_auth_configured
+from impost.api.auth import CurrentPrincipal, is_auth_configured, is_authenticated_request
 from impost.api.deps import StorageDep
-from impost.auth import ANONYMOUS_PRINCIPAL_SUB
+from impost.api.policy import enforce_policy
+from impost.errors import StorageError
 from impost.storage.protocol import AgentRow
 from impost.wire.api import AgentRegistration
 
@@ -46,7 +47,10 @@ def _to_registration(row: AgentRow) -> AgentRegistration:
 
 @router.post("", response_model=AgentRegistration, status_code=status.HTTP_201_CREATED)
 async def create_agent(
-    body: CreateAgentBody, storage: StorageDep, principal: CurrentPrincipal
+    request: Request,
+    body: CreateAgentBody,
+    storage: StorageDep,
+    principal: CurrentPrincipal,  # noqa: ARG001 -- triggers 401 in strict mode
 ) -> AgentRegistration:
     """Register an agent. Requires a named principal when auth is configured.
 
@@ -62,30 +66,58 @@ async def create_agent(
     against, so this stays open and ``/agents`` is a trusted-network-only
     surface (same posture as attaching a principal to a thread).
     """
-    if is_auth_configured() and principal.sub == ANONYMOUS_PRINCIPAL_SUB:
+    if is_auth_configured(request) and not is_authenticated_request(request):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="agent registration requires an authenticated principal",
         )
-    row = await storage.create_agent(
-        id=str(uuid4()),
-        name=body.name,
-        entry_point=body.entry_point,
-        version=body.version,
-        config_path=body.config_path,
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="agent:register",
+        resource_type="agent",
+        resource_id=body.name,
     )
+    try:
+        row = await storage.create_agent(
+            id=str(uuid4()),
+            name=body.name,
+            entry_point=body.entry_point,
+            version=body.version,
+            config_path=body.config_path,
+        )
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"agent ({body.name!r}, {body.version!r}) already exists",
+        ) from exc
     return _to_registration(row)
 
 
 @router.get("", response_model=list[AgentRegistration])
-async def list_agents(storage: StorageDep, principal: CurrentPrincipal) -> list[AgentRegistration]:
+async def list_agents(
+    request: Request, storage: StorageDep, principal: CurrentPrincipal
+) -> list[AgentRegistration]:
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="agent:read",
+        resource_type="agent",
+    )
     return [_to_registration(r) for r in await storage.list_agents()]
 
 
 @router.get("/{agent_id}", response_model=AgentRegistration)
 async def get_agent(
-    agent_id: str, storage: StorageDep, principal: CurrentPrincipal
+    request: Request, agent_id: str, storage: StorageDep, principal: CurrentPrincipal
 ) -> AgentRegistration:
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="agent:read",
+        resource_type="agent",
+        resource_id=agent_id,
+    )
     row = await storage.get_agent(agent_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="agent not found")

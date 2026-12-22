@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 
 from impost.storage.factory import build_storage
 from impost.storage.protocol import IStorage
@@ -27,15 +27,31 @@ async def init_storage(dsn: str) -> IStorage:
     return storage
 
 
-async def get_storage() -> IStorage:
-    """FastAPI dependency: return the initialized storage handle.
+def set_global_storage(storage: IStorage | None) -> None:
+    """Sync the fallback module-level storage pointer (for direct helpers/tests)."""
+    global _storage
+    _storage = storage
 
-    Raises RuntimeError if called before ``init_storage`` (i.e. outside the
-    app lifespan).
+
+async def get_storage(request: Request | None = None) -> IStorage:
+    """Return the active storage handle.
+
+    Prefers the per-app ``app.state.impost_storage`` when a ``Request`` is
+    provided, falling back to the module-level singleton initialized via
+    ``init_storage`` (used by tests that pre-seed storage before creating an
+    app with ``dsn=None``).
     """
+    if request is not None:
+        app_storage = getattr(request.app.state, "impost_storage", None)
+        if app_storage is not None:
+            return app_storage  # type: ignore[no-any-return]
     if _storage is None:
         raise RuntimeError("storage not initialized; call init_storage() in lifespan")
     return _storage
+
+
+async def _storage_dep(request: Request) -> IStorage:
+    return await get_storage(request)
 
 
 async def reset_storage_for_tests() -> None:
@@ -46,4 +62,4 @@ async def reset_storage_for_tests() -> None:
         _storage = None
 
 
-StorageDep = Annotated[IStorage, Depends(get_storage)]
+StorageDep = Annotated[IStorage, Depends(_storage_dep)]

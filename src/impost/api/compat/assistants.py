@@ -80,21 +80,23 @@ voussoir, no ctxforge) per the standing framework-decoupling rule.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-from collections.abc import AsyncIterator
-from typing import Any
+from collections.abc import AsyncGenerator, AsyncIterator
+from datetime import UTC, datetime
+from typing import Any, Literal, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sse_starlette.sse import EventSourceResponse
 
-from impost.api.auth import CurrentPrincipal
+from impost.api.auth import CurrentPrincipal, is_auth_configured, is_authenticated_request
 from impost.api.deps import StorageDep
 from impost.coordinator.interrupts import prepare_resume
 from impost.errors import StorageError
 from impost.observability.metrics import inc_runs_queued
-from impost.storage.protocol import IStorage, MessageRow, RunRow, ThreadRow
+from impost.storage.protocol import InterruptRow, IStorage, MessageRow, RunRow, ThreadRow
 from impost.wire.status import RunStatus, is_terminal_status
 
 # OpenAI-flavoured object types embedded in every projection. The SDK
@@ -143,9 +145,12 @@ DEFAULT_RUN_INSTRUCTIONS = ""
 def _unix_seconds(dt: Any) -> int:
     """Convert a ``datetime`` (or any object with ``timestamp()``) to Unix seconds.
 
-    OpenAI wire formats use ``int`` seconds-since-epoch; impost stores
-    timezone-aware ``datetime``. This is the projection boundary.
+    OpenAI wire formats use ``int`` seconds-since-epoch; impost stores UTC
+    timestamps (which SQLite returns as naive datetimes). Attach UTC when naive
+    so timestamps aren't shifted by the host's local timezone offset.
     """
+    if isinstance(dt, datetime) and dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
     return int(dt.timestamp())
 
 
@@ -243,8 +248,10 @@ async def _latest_user_prompt(storage: IStorage, *, thread_id: str) -> str | Non
 
     ``None`` when the thread has no user messages yet — the run is then
     created with no input, matching an agent driven purely by instructions.
+    Uses ``before=2**63 - 1`` so ``storage.list_messages`` fetches the
+    newest ``_PROMPT_LOOKBACK`` rows rather than the oldest 50.
     """
-    rows = await storage.list_messages(thread_id, limit=_PROMPT_LOOKBACK)
+    rows = await storage.list_messages(thread_id, limit=_PROMPT_LOOKBACK, before=2**63 - 1)
     for row in reversed(rows):
         if row.role == "user":
             return _content_to_text(row.content_json)
@@ -271,7 +278,33 @@ def _project_message(row: MessageRow) -> dict[str, Any]:
     }
 
 
-def _project_run(row: RunRow, *, assistant_id: str) -> dict[str, Any]:
+def _project_required_action(interrupt: InterruptRow | None) -> dict[str, Any] | None:
+    """Project an impost pending InterruptRow onto OpenAI's required_action shape."""
+    if interrupt is None:
+        return None
+    return {
+        "type": "submit_tool_outputs",
+        "submit_tool_outputs": {
+            "tool_calls": [
+                {
+                    "id": interrupt.id,
+                    "type": "function",
+                    "function": {
+                        "name": interrupt.kind,
+                        "arguments": json.dumps(interrupt.payload_json),
+                    },
+                }
+            ]
+        },
+    }
+
+
+def _project_run(
+    row: RunRow,
+    *,
+    assistant_id: str,
+    interrupt: InterruptRow | None = None,
+) -> dict[str, Any]:
     """Project an impost RunRow onto an OpenAI Run wire object.
 
     ``assistant_id`` is plumbed through from the inbound request body --
@@ -324,7 +357,11 @@ def _project_run(row: RunRow, *, assistant_id: str) -> dict[str, Any]:
         "response_format": "auto",
         "tool_choice": "auto",
         "parallel_tool_calls": True,
-        "required_action": None,
+        "required_action": (
+            _project_required_action(interrupt)
+            if row.status == RunStatus.requires_action.value
+            else None
+        ),
         "reasoning_effort": None,
     }
 
@@ -476,75 +513,101 @@ async def _run_event_body(
     initial = await storage.get_run(run_id)
     if initial is None:
         return
+    initial_interrupt = (
+        await storage.get_pending_interrupt(run_id=run_id)
+        if initial.status == RunStatus.requires_action.value
+        else None
+    )
     yield {
         "event": "thread.run.created",
-        "data": json.dumps(_project_run(initial, assistant_id=assistant_id)),
+        "data": json.dumps(
+            _project_run(initial, assistant_id=assistant_id, interrupt=initial_interrupt)
+        ),
     }
     if initial.status == RunStatus.running.value:
         yield {
             "event": "thread.run.in_progress",
             "data": json.dumps(_project_run(initial, assistant_id=assistant_id)),
         }
+    elif initial.status == RunStatus.requires_action.value:
+        yield {
+            "event": "thread.run.requires_action",
+            "data": json.dumps(
+                _project_run(initial, assistant_id=assistant_id, interrupt=initial_interrupt)
+            ),
+        }
+        return
 
     cursor = 0
     last_emitted_status = initial.status
     terminal_drain_polls = 0
     emitted_terminal = False
+    stop = asyncio.Event()
+    listener = cast(
+        AsyncGenerator[str, None],
+        storage.listen_for_run_events(run_id=run_id, stop=stop),
+    )
+    try:
+        async for _signal in listener:
+            events = await storage.read_events(run_id=run_id, from_seq=cursor)
+            for evt in events:
+                cursor = evt.seq
+                if evt.kind == "requires_action":
+                    run = await storage.get_run(run_id)
+                    if run is not None:
+                        interrupt = await storage.get_pending_interrupt(run_id=run_id)
+                        yield {
+                            "event": "thread.run.requires_action",
+                            "data": json.dumps(
+                                _project_run(run, assistant_id=assistant_id, interrupt=interrupt)
+                            ),
+                        }
+                        # OpenAI Assistants streams MUST terminate with [DONE] on
+                        # requires_action so SDK clients can submit tool outputs.
+                        return
 
-    while True:
-        events = await storage.read_events(run_id=run_id, from_seq=cursor)
-        for evt in events:
-            cursor = evt.seq
-            # Translate impost event kinds we care about; ignore the rest.
-            if evt.kind == "requires_action":
-                # Pull the freshest run snapshot so required_action is
-                # hydrated via the next refresh; emit the event with
-                # current data.
-                run = await storage.get_run(run_id)
-                if run is not None:
+            run = await storage.get_run(run_id)
+            if run is None:
+                return
+            if run.status != last_emitted_status:
+                mapped = STATUS_IMPOST_TO_OPENAI.get(run.status, run.status)
+                if mapped == "in_progress":
                     yield {
-                        "event": "thread.run.requires_action",
+                        "event": "thread.run.in_progress",
                         "data": json.dumps(_project_run(run, assistant_id=assistant_id)),
                     }
+                elif mapped == "requires_action":
+                    interrupt = await storage.get_pending_interrupt(run_id=run_id)
+                    yield {
+                        "event": "thread.run.requires_action",
+                        "data": json.dumps(
+                            _project_run(run, assistant_id=assistant_id, interrupt=interrupt)
+                        ),
+                    }
+                    return
+                elif mapped in {"completed", "failed", "cancelled"}:
+                    yield {
+                        "event": f"thread.run.{mapped}",
+                        "data": json.dumps(_project_run(run, assistant_id=assistant_id)),
+                    }
+                    emitted_terminal = True
+                last_emitted_status = run.status
 
-        # Refresh run + emit status-transition events when impost's
-        # backend status has changed since the last poll.
-        run = await storage.get_run(run_id)
-        if run is None:
-            return
-        if run.status != last_emitted_status:
-            mapped = STATUS_IMPOST_TO_OPENAI.get(run.status, run.status)
-            # We've already emitted ``thread.run.created`` for queued;
-            # subsequent status transitions get their own event.
-            if mapped == "in_progress":
-                yield {
-                    "event": "thread.run.in_progress",
-                    "data": json.dumps(_project_run(run, assistant_id=assistant_id)),
-                }
-            elif mapped in {"completed", "failed", "cancelled"}:
-                yield {
-                    "event": f"thread.run.{mapped}",
-                    "data": json.dumps(_project_run(run, assistant_id=assistant_id)),
-                }
-                emitted_terminal = True
-            last_emitted_status = run.status
-
-        if is_terminal_status(run.status):
-            if not emitted_terminal:
-                # Status was already terminal before stream open --
-                # emit the terminal event once before draining.
-                mapped = STATUS_IMPOST_TO_OPENAI.get(run.status, run.status)
-                yield {
-                    "event": f"thread.run.{mapped}",
-                    "data": json.dumps(_project_run(run, assistant_id=assistant_id)),
-                }
-                emitted_terminal = True
-            if terminal_drain_polls >= SSE_TERMINAL_GRACE_POLLS:
-                # Drained: stop. The wrapper appends the [DONE] sentinel.
-                return
-            terminal_drain_polls += 1
-
-        await asyncio.sleep(SSE_POLL_INTERVAL_S)
+            if is_terminal_status(run.status):
+                if not emitted_terminal:
+                    mapped = STATUS_IMPOST_TO_OPENAI.get(run.status, run.status)
+                    yield {
+                        "event": f"thread.run.{mapped}",
+                        "data": json.dumps(_project_run(run, assistant_id=assistant_id)),
+                    }
+                    emitted_terminal = True
+                if terminal_drain_polls >= SSE_TERMINAL_GRACE_POLLS:
+                    return
+                terminal_drain_polls += 1
+    finally:
+        stop.set()
+        with contextlib.suppress(BaseException):
+            await listener.aclose()
 
 
 def _assert_thread_ownership(thread: ThreadRow, principal_sub: str) -> None:
@@ -598,20 +661,26 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
 
     @router.post("/threads", status_code=status.HTTP_200_OK)
     async def create_thread(
+        request: Request,
         body: CreateThreadBody,
         storage: StorageDep,
-        principal: CurrentPrincipal,  # noqa: ARG001 -- triggers strict-auth 401 at dep injection
+        principal: CurrentPrincipal,
     ) -> dict[str, Any]:
-        # Compat-created threads carry principal=None (no ownership
-        # constraint) -- see divergence #6 in the module docstring. We
-        # still inject ``CurrentPrincipal`` so strict-auth deployments
-        # require a valid bearer token to reach this endpoint.
+        effective_principal: dict[str, Any] | None = None
+        if is_auth_configured(request) and is_authenticated_request(request):
+            effective_principal = {"sub": principal.sub}
+            if principal.iss is not None:
+                effective_principal["iss"] = principal.iss
+            if principal.aud is not None:
+                effective_principal["aud"] = principal.aud
+            if principal.claims:
+                effective_principal["claims"] = dict(principal.claims)
         try:
             row = await storage.create_thread(
                 id=str(uuid4()),
                 agent_id=default_agent_id,
                 user_id=None,
-                principal=None,
+                principal=effective_principal,
                 metadata=dict(body.metadata) if body.metadata else {},
             )
         except StorageError as exc:
@@ -672,6 +741,8 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
         thread_id: str,
         storage: StorageDep,
         principal: CurrentPrincipal,
+        limit: int = Query(default=20, ge=1, le=100),
+        order: Literal["asc", "desc"] = Query(default="desc"),
     ) -> dict[str, Any]:
         thread = await storage.get_thread(thread_id)
         if thread is None:
@@ -680,15 +751,24 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
                 detail=f"thread {thread_id} not found",
             )
         _assert_thread_ownership(thread, principal.sub)
-        rows = await storage.list_messages(thread_id, limit=100, before=None)
+        if order == "desc":
+            rows = await storage.list_messages(thread_id, limit=limit + 1, before=2**63 - 1)
+            has_more = len(rows) > limit
+            if has_more:
+                rows = rows[-limit:]
+            rows = list(reversed(rows))
+        else:
+            rows = await storage.list_messages(thread_id, limit=limit + 1, before=None)
+            has_more = len(rows) > limit
+            if has_more:
+                rows = rows[:limit]
         data = [_project_message(r) for r in rows]
-        # OpenAI's list endpoints return ``{object, data, first_id, last_id, has_more}``.
         return {
             "object": "list",
             "data": data,
             "first_id": data[0]["id"] if data else None,
             "last_id": data[-1]["id"] if data else None,
-            "has_more": False,
+            "has_more": has_more,
         }
 
     @router.post("/threads/{thread_id}/runs", status_code=status.HTTP_200_OK)
@@ -776,10 +856,15 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
             )
         _assert_thread_ownership(thread, principal.sub)
         row = await _load_run_in_thread(storage, thread_id=thread_id, run_id=run_id)
+        interrupt = (
+            await storage.get_pending_interrupt(run_id=run_id)
+            if row.status == RunStatus.requires_action.value
+            else None
+        )
         # The compat layer doesn't track the original assistant_id off the
         # run row -- fall back to the agent_id pin, which the F7 test uses
         # interchangeably.
-        return _project_run(row, assistant_id=row.agent_id)
+        return _project_run(row, assistant_id=row.agent_id, interrupt=interrupt)
 
     @router.post("/threads/{thread_id}/runs/{run_id}/cancel")
     async def cancel_run(
@@ -830,10 +915,15 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
                 detail=f"thread {thread_id} not found",
             )
         _assert_thread_ownership(thread, principal.sub)
-        await _load_run_in_thread(storage, thread_id=thread_id, run_id=run_id)
+        run = await _load_run_in_thread(storage, thread_id=thread_id, run_id=run_id)
+        if run.status != RunStatus.requires_action.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "run_not_awaiting_input", "status": run.status},
+            )
         if not body.tool_outputs:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="tool_outputs must be non-empty",
             )
         # Reject multi-output bodies loudly -- impost's interrupt model is
@@ -841,7 +931,7 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
         # be worse than failing fast (divergence #2 in module docstring).
         if len(body.tool_outputs) != 1:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={
                     "code": "compat_tool_outputs_arity_mismatch",
                     "message": (

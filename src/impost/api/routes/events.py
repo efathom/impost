@@ -29,11 +29,12 @@ import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import cast
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
 from sse_starlette.sse import EventSourceResponse
 
 from impost.api.auth import CurrentPrincipal
 from impost.api.deps import StorageDep
+from impost.api.policy import enforce_policy
 from impost.storage.protocol import IStorage
 from impost.wire.status import is_terminal_status
 
@@ -49,10 +50,11 @@ _TERMINAL_GRACE_POLLS = 1
 
 @router.get("/{run_id}/events")
 async def stream_events(
+    request: Request,
     run_id: str,
     storage: StorageDep,
     principal: CurrentPrincipal,
-    last_event_id: int | None = Header(default=None, alias="Last-Event-Id"),
+    last_event_id: int | None = Header(default=None, alias="Last-Event-Id", ge=0, le=2**63 - 1),
 ) -> EventSourceResponse:
     """Stream the run's events as SSE.
 
@@ -66,15 +68,20 @@ async def stream_events(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="run not found")
 
     thread = await storage.get_thread(run.thread_id)
-    if (
-        thread is not None
-        and thread.principal_json is not None
-        and thread.principal_json.get("sub") != principal.sub
-    ):
+    if thread is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="run thread not found")
+    if thread.principal_json is not None and thread.principal_json.get("sub") != principal.sub:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="run belongs to a thread owned by a different principal",
         )
+    await enforce_policy(
+        request,
+        principal=principal,
+        action="events:stream",
+        resource_type="run",
+        resource_id=run_id,
+    )
 
     return EventSourceResponse(_event_gen(storage, run_id, last_event_id or 0))
 
@@ -104,24 +111,25 @@ async def _event_gen(
         storage.listen_for_run_events(run_id=run_id, stop=stop),
     )
     try:
-        async for _signal in listener:
+        async for signal in listener:
             batch = await storage.read_events(run_id=run_id, from_seq=cursor)
-            for evt in batch:
-                cursor = evt.seq
-                yield {
-                    "id": str(evt.seq),
-                    "event": evt.kind,
-                    "data": json.dumps(evt.payload_json),
-                }
+            if batch:
+                terminal_drain_polls = 0
+                for evt in batch:
+                    cursor = evt.seq
+                    yield {
+                        "id": str(evt.seq),
+                        "event": evt.kind,
+                        "data": json.dumps(evt.payload_json),
+                    }
 
-            # Check terminal status; do one extra drain cycle before closing
-            # so the final event (done / run_failed / cancelled) lands.
+            # Check terminal status; require an empty idle wake cycle before
+            # closing so trailing events (telemetry drain / saga compensations)
+            # are not dropped by back-to-back NOTIFY signals.
             run = await storage.get_run(run_id)
             if run is None:
-                # Race: run was deleted mid-stream (shouldn't happen in v1
-                # since impost doesn't delete runs, but be defensive).
                 return
-            if is_terminal_status(run.status):
+            if is_terminal_status(run.status) and not batch and signal == "":
                 if terminal_drain_polls >= _TERMINAL_GRACE_POLLS:
                     return
                 terminal_drain_polls += 1

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -29,6 +30,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 _EXEMPT_PATHS = frozenset({"/healthz", "/readyz"})
 _EVICT_AFTER_S = 60.0
+_DEFAULT_MAX_KEYS = 10_000
 
 
 class RateLimitConfig(BaseModel):
@@ -37,8 +39,9 @@ class RateLimitConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    requests_per_second: float = Field(gt=0.0)
+    requests_per_second: float = Field(gt=0.0, allow_inf_nan=False)
     burst: int = Field(ge=1)
+    max_keys: int = Field(default=_DEFAULT_MAX_KEYS, ge=1)
 
     @field_validator("burst", mode="before")
     @classmethod
@@ -78,13 +81,16 @@ class TokenBucket:
 
 
 class RateLimiter:
-    """Async-safe collection of per-key token buckets."""
+    """Async-safe collection of per-key token buckets with bounded LRU capacity."""
 
     def __init__(self, config: RateLimitConfig) -> None:
         self._config = config
-        self._buckets: dict[str, TokenBucket] = {}
+        self._buckets: OrderedDict[str, TokenBucket] = OrderedDict()
         self._lock = asyncio.Lock()
         self._last_evict = time.monotonic()
+        # Ensure slow-rate buckets (< 1/60 rps) aren't evicted before they
+        # would naturally refill to burst capacity.
+        self._idle_evict_s = max(_EVICT_AFTER_S, config.burst / config.requests_per_second)
 
     async def acquire(self, key: str) -> tuple[bool, float]:
         now = time.monotonic()
@@ -92,22 +98,29 @@ class RateLimiter:
             self._evict_stale(now)
             bucket = self._buckets.get(key)
             if bucket is None:
+                while len(self._buckets) >= self._config.max_keys:
+                    self._buckets.popitem(last=False)
                 bucket = TokenBucket(
                     rate=self._config.requests_per_second,
                     burst=self._config.burst,
                     now=now,
                 )
                 self._buckets[key] = bucket
+            else:
+                self._buckets.move_to_end(key)
             return bucket.try_acquire(now)
 
     def _evict_stale(self, now: float) -> None:
-        # Bound memory: drop buckets idle for longer than the eviction window.
+        # Evict oldest idle buckets in O(expired) time without full-dict copies.
         if now - self._last_evict < _EVICT_AFTER_S:
             return
         self._last_evict = now
-        for key in list(self._buckets):
-            if now - self._buckets[key].last > _EVICT_AFTER_S:
-                del self._buckets[key]
+        while self._buckets:
+            oldest_key, oldest_bucket = next(iter(self._buckets.items()))
+            if now - oldest_bucket.last > self._idle_evict_s:
+                del self._buckets[oldest_key]
+            else:
+                break
 
 
 KeyFunc = Callable[[Scope], str]
