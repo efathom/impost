@@ -773,6 +773,7 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
 
     @router.post("/threads/{thread_id}/runs", status_code=status.HTTP_200_OK)
     async def create_run(
+        request: Request,
         thread_id: str,
         body: CreateRunBody,
         storage: StorageDep,
@@ -820,25 +821,40 @@ def create_assistants_router(*, default_agent_id: str) -> APIRouter:
                 idempotency_key=None,
                 model=body.model,
                 temperature=body.temperature,
+                enforce_single_in_flight=True,
             )
         except StorageError as exc:
+            if exc.details.get("code") == "run_in_progress":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="run already in flight on this thread",
+                ) from exc
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
         inc_runs_queued(1)
 
         if body.stream:
-            # Stream the run's lifecycle events as Assistants SSE events.
-            # ``EventSourceResponse`` handles the wire framing (id/event/data
-            # lines + double-newline terminators). The SDK closes the stream
-            # when it sees ``data: [DONE]``.
-            return EventSourceResponse(
-                _stream_run_events(
-                    storage,
-                    thread_id=thread_id,
-                    run_id=row.id,
-                    assistant_id=body.assistant_id,
+            sse_limiter = getattr(request.app.state, "impost_sse_limiter", None)
+            if sse_limiter is not None and not sse_limiter.try_acquire():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="maximum concurrent SSE streams reached",
                 )
-            )
+
+            async def _guarded_stream() -> AsyncIterator[dict[str, str]]:
+                try:
+                    async for item in _stream_run_events(
+                        storage,
+                        thread_id=thread_id,
+                        run_id=row.id,
+                        assistant_id=body.assistant_id,
+                    ):
+                        yield item
+                finally:
+                    if sse_limiter is not None:
+                        sse_limiter.release()
+
+            return EventSourceResponse(_guarded_stream())
         return _project_run(row, assistant_id=body.assistant_id)
 
     @router.get("/threads/{thread_id}/runs/{run_id}")

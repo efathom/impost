@@ -245,7 +245,11 @@ async def execute_run(
             except FencingViolation:
                 _LOG.warning("fencing_violation", run_id=run.id)
                 try:
-                    await sink.append_event(kind="worker_released", payload={"reason": "reclaimed"})
+                    await sink.append_event(
+                        kind="worker_released",
+                        payload={"reason": "reclaimed"},
+                        fenced=False,
+                    )
                 except Exception as evt_exc:  # noqa: BLE001
                     _LOG.warning("worker_released_event_failed", run_id=run.id, error=str(evt_exc))
                 return

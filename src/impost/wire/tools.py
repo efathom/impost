@@ -32,20 +32,38 @@ class ToolResultHandle(BaseModel):
     schema_ref: str | None = None
 
 
+class ToolInterrupt(BaseModel):
+    """Structured HITL interrupt raised inside a tool subprocess.
+
+    Carries framework-agnostic interrupt metadata across the subprocess boundary
+    so the worker's bridge can re-raise the framework's ``InterruptRequest`` and
+    pause the run in ``requires_action``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    payload: dict[str, Any] = {}
+
+
 class ToolResult(BaseModel):
-    """Tool RPC result envelope. Exactly one of value/handle/error is set."""
+    """Tool RPC result envelope. Exactly one of value/handle/error/interrupt is set."""
 
     model_config = ConfigDict(extra="forbid")
 
     value: dict[str, Any] | None = None
     handle: ToolResultHandle | None = None
     error: ToolError | None = None
+    interrupt: ToolInterrupt | None = None
 
     @model_validator(mode="after")
     def exactly_one_branch(self) -> ToolResult:
-        set_count = sum(1 for x in (self.value, self.handle, self.error) if x is not None)
+        set_count = sum(
+            1 for x in (self.value, self.handle, self.error, self.interrupt) if x is not None
+        )
         if set_count != 1:
             raise ValueError(
-                f"ToolResult must have exactly one of value/handle/error set; got {set_count}"
+                "ToolResult must have exactly one of value/handle/error/interrupt set; "
+                f"got {set_count}"
             )
         return self

@@ -204,8 +204,14 @@ async def create_run(
             idempotency_key=body.idempotency_key,
             model=body.model,
             temperature=body.temperature,
+            enforce_single_in_flight=True,
         )
     except StorageError as exc:
+        if exc.details.get("code") == "run_in_progress":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=exc.details,
+            ) from exc
         # FK violation (race: thread or agent deleted between checks and
         # the INSERT) — surface as 404 instead of 500.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -480,10 +486,16 @@ async def replay_run(
             source_run_id=run_id,
             checkpoint_id=body.from_checkpoint_id,
             new_run_id=new_run_id,
+            enforce_single_in_flight=True,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except StorageError as exc:
+        if exc.details.get("code") == "run_in_progress":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=exc.details,
+            ) from exc
         # Cross-run checkpoint -> 422 (the request is shaped correctly but
         # semantically invalid for this run). Distinct from a missing
         # checkpoint which surfaces as 404 above.

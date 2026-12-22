@@ -9,9 +9,10 @@ from contextlib import contextmanager
 from typing import Any
 
 try:
-    from opentelemetry import trace
+    from opentelemetry import metrics, trace
     from opentelemetry.trace import NoOpTracer
 except ImportError:  # pragma: no cover -- opentelemetry is a required dep
+    metrics = None  # type: ignore[assignment]
     trace = None  # type: ignore[assignment]
     NoOpTracer = None  # type: ignore[assignment, misc]
 
@@ -33,6 +34,37 @@ def get_tracer(name: str = "impost") -> Any:
     if otel_disabled() or trace is None:
         return _CACHED_NOOP_TRACER
     return trace.get_tracer(name)
+
+
+def flush_and_shutdown_otel(*, timeout_ms: int = 5000, shutdown: bool = True) -> None:
+    """Best-effort flush (+ optional shutdown) of configured global OTel SDK providers.
+
+    Safe to call when OTel is disabled or only proxy/no-op providers are active.
+    Pass ``shutdown=False`` from reusable ASGI app lifespans so multiple apps
+    in one process do not permanently close the process-wide SDK provider.
+    """
+    if otel_disabled():
+        return
+    if trace is not None:
+        with contextlib.suppress(Exception):
+            tp = trace.get_tracer_provider()
+            force_flush = getattr(tp, "force_flush", None)
+            if callable(force_flush):
+                force_flush(timeout_ms)
+            if shutdown:
+                shutdown_fn = getattr(tp, "shutdown", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
+    if metrics is not None:
+        with contextlib.suppress(Exception):
+            mp = metrics.get_meter_provider()
+            force_flush = getattr(mp, "force_flush", None)
+            if callable(force_flush):
+                force_flush(timeout_ms)
+            if shutdown:
+                shutdown_fn = getattr(mp, "shutdown", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
 
 
 @contextmanager

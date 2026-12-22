@@ -15,19 +15,29 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import TYPE_CHECKING
 
 import structlog
 
 from impost.coordinator.liveness import LIVENESS_SCAN_INTERVAL_S, liveness_scan_once
 from impost.logging_setup import configure_logging
+from impost.observability.otel import flush_and_shutdown_otel
 from impost.shutdown import install_shutdown
 from impost.storage.factory import build_storage, redact_dsn
 from impost.storage.protocol import IStorage
 
+if TYPE_CHECKING:
+    from impost.tools.gateway import ToolGateway
+
 _LOG = structlog.get_logger(__name__)
 
 
-async def run_reaper_when_leader(*, storage: IStorage, stop: asyncio.Event) -> None:
+async def run_reaper_when_leader(
+    *,
+    storage: IStorage,
+    stop: asyncio.Event,
+    gateway: ToolGateway | None = None,
+) -> None:
     """Run the liveness reaper only while this process holds the lease.
 
     Elects a single reaper among all coordinator instances / embedded
@@ -66,7 +76,10 @@ async def run_reaper_when_leader(*, storage: IStorage, stop: asyncio.Event) -> N
         if last_scan is not None and now - last_scan < LIVENESS_SCAN_INTERVAL_S:
             continue
         last_scan = now
-        await liveness_scan_once(storage=storage)
+        if gateway is not None:
+            await liveness_scan_once(storage=storage, gateway=gateway)
+        else:
+            await liveness_scan_once(storage=storage)
 
 
 async def run_coordinator(*, dsn: str) -> None:
@@ -88,4 +101,5 @@ async def run_coordinator(*, dsn: str) -> None:
         await run_reaper_when_leader(storage=storage, stop=stop)
     finally:
         await storage.close()
+        flush_and_shutdown_otel()
         _LOG.info("coordinator_stopped")

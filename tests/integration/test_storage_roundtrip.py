@@ -605,3 +605,130 @@ async def test_delete_policy_keeps_its_revision_history(storage: IStorage) -> No
 async def test_delete_unknown_policy_raises_lookup_error(storage: IStorage) -> None:
     with pytest.raises(LookupError, match="not found"):
         await storage.delete_policy(name="no-such-policy", actor="tester")
+
+
+async def test_wave2_single_in_flight_and_fenced_writes_and_reclaim_cap(
+    storage: IStorage,
+) -> None:
+    """Wave 2 invariants verified across both SQLite and live Postgres."""
+    from impost.errors import FencingViolation
+
+    agent_id, thread_id = str(uuid4()), str(uuid4())
+    agent_version = await _create_unique_agent(storage, agent_id=agent_id)
+    await storage.create_thread(
+        id=thread_id, agent_id=agent_id, user_id=None, principal=None, metadata={}
+    )
+    run = await storage.create_run(
+        id=str(uuid4()),
+        thread_id=thread_id,
+        agent_id=agent_id,
+        agent_version_pin=agent_version,
+        input=None,
+        idempotency_key=None,
+        enforce_single_in_flight=True,
+    )
+    with pytest.raises(StorageError) as exc_info:
+        await storage.create_run(
+            id=str(uuid4()),
+            thread_id=thread_id,
+            agent_id=agent_id,
+            agent_version_pin=agent_version,
+            input=None,
+            idempotency_key=None,
+            enforce_single_in_flight=True,
+        )
+    assert exc_info.value.details["code"] == "run_in_progress"
+
+    worker_id = f"w-{uuid4().hex[:8]}"
+    gen = await register_worker(storage, worker_id)
+    claimed = await storage.claim_next_queued_run(worker_id=worker_id, expected_generation=gen)
+    assert claimed is not None
+    # Claim might pick another queued run in shared Postgres DB if any existed,
+    # though tests clean up; verify fencing on our specific run directly.
+    if claimed.id == run.id:
+        stale_gen = claimed.fencing_generation
+        await storage.reclaim_run(run_id=run.id, max_reclaims=2)
+        with pytest.raises(FencingViolation):
+            await storage.append_event(
+                run_id=run.id, kind="token", payload={}, expected_generation=stale_gen
+            )
+        with pytest.raises(FencingViolation):
+            await storage.start_step(
+                run_id=run.id,
+                kind="tool",
+                name="t",
+                args_hash="h",
+                input={},
+                expected_generation=stale_gen,
+            )
+        with pytest.raises(FencingViolation):
+            await storage.create_interrupt(
+                run_id=run.id, kind="approval", payload={}, expected_generation=stale_gen
+            )
+        # Re-claim and hit poison-pill cap on second reclaim.
+        c2 = await storage.claim_next_queued_run(worker_id=worker_id, expected_generation=gen)
+        assert c2 is not None and c2.id == run.id
+        await storage.reclaim_run(run_id=run.id, max_reclaims=2)
+        failed = await storage.get_run(run.id)
+        assert failed is not None
+        assert failed.status == "failed"
+        assert failed.reclaim_count == 2
+        assert failed.error_json is not None
+        assert failed.error_json["type"] == "MaxReclaimsExceeded"
+
+
+async def test_wave2_postgres_multiplexed_listen(storage: IStorage) -> None:
+    """Two concurrent Postgres SSE listeners share one asyncpg LISTEN connection."""
+    import asyncio
+
+    from impost.storage.postgres import PostgresStorage
+
+    if not isinstance(storage, PostgresStorage):
+        return
+
+    agent_id, thread_id, run_id = str(uuid4()), str(uuid4()), str(uuid4())
+    agent_version = await _create_unique_agent(storage, agent_id=agent_id)
+    await storage.create_thread(
+        id=thread_id, agent_id=agent_id, user_id=None, principal=None, metadata={}
+    )
+    await storage.create_run(
+        id=run_id,
+        thread_id=thread_id,
+        agent_id=agent_id,
+        agent_version_pin=agent_version,
+        input=None,
+        idempotency_key=None,
+    )
+
+    stop = asyncio.Event()
+    ready_1 = asyncio.Event()
+    ready_2 = asyncio.Event()
+    seen_1 = asyncio.Event()
+    seen_2 = asyncio.Event()
+
+    async def _watch(ready: asyncio.Event, seen: asyncio.Event) -> None:
+        first = True
+        async for payload in storage.listen_for_run_events(run_id=run_id, stop=stop):
+            if first:
+                first = False
+                ready.set()
+                continue
+            if payload:
+                seen.set()
+                return
+
+    t1 = asyncio.create_task(_watch(ready_1, seen_1))
+    t2 = asyncio.create_task(_watch(ready_2, seen_2))
+    try:
+        await asyncio.wait_for(asyncio.gather(ready_1.wait(), ready_2.wait()), timeout=3.0)
+        assert storage._event_mux is not None
+        assert storage._event_mux._asyncpg_conn is not None
+        assert not storage._event_mux._asyncpg_conn.is_closed()
+        channel = f"runs_events_{run_id}"
+        assert len(storage._event_mux._channels.get(channel, ())) == 2
+
+        await storage.append_event(run_id=run_id, kind="token", payload={"text": "ping"})
+        await asyncio.wait_for(asyncio.gather(seen_1.wait(), seen_2.wait()), timeout=3.0)
+    finally:
+        stop.set()
+        await asyncio.gather(t1, t2)

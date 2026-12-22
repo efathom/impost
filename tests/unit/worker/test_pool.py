@@ -53,7 +53,7 @@ async def test_run_one_worker_loads_both_registries(tmp_path: Path) -> None:
     fake_storage.initialize = AsyncMock()
     fake_storage.close = AsyncMock()
 
-    async def fake_liveness_loop(*, storage: object, stop: object) -> None:
+    async def fake_liveness_loop(*, storage: object, stop: object, gateway: object = None) -> None:
         # No-op — real liveness_loop would block on stop.wait(); this
         # test's fake_worker.run_forever returns immediately without
         # setting stop, so we'd otherwise hit the 5s drain timeout.
@@ -104,7 +104,7 @@ async def test_run_one_worker_loads_tool_registry_from_yaml(tmp_path: Path) -> N
     fake_storage.initialize = AsyncMock()
     fake_storage.close = AsyncMock()
 
-    async def fake_liveness_loop(*, storage: object, stop: object) -> None:
+    async def fake_liveness_loop(*, storage: object, stop: object, gateway: object = None) -> None:
         return None
 
     with (
@@ -137,8 +137,10 @@ async def test_run_one_worker_spawns_liveness_loop(tmp_path: Path) -> None:
 
     liveness_calls: list[dict[str, object]] = []
 
-    async def fake_liveness_loop(*, storage: object, stop: asyncio.Event) -> None:
-        liveness_calls.append({"storage": storage, "stop": stop})
+    async def fake_liveness_loop(
+        *, storage: object, stop: asyncio.Event, gateway: object = None
+    ) -> None:
+        liveness_calls.append({"storage": storage, "stop": stop, "gateway": gateway})
         # Block until stop is set, then exit
         await stop.wait()
 

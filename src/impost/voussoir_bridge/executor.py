@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from pydantic import BaseModel
+from voussoir.agent.interrupts import InterruptRequest
 
 from impost.auth.protocol import Principal
 from impost.errors import PolicyDenied, ToolDispatchError
@@ -93,17 +94,21 @@ class RuntimeMediatedExecutor:
         principal: Principal | None = (
             ctx_principal if isinstance(ctx_principal, Principal) else self._sink.principal
         )
+        dispatch_kwargs: dict[str, Any] = {
+            "tool_module": spec.module,
+            "tool_name": spec.attr,
+            "logical_tool_name": spec.name,
+            "args_json": args_dict,
+            "capability": capability,
+            "principal": principal,
+            "run_id": self._sink.run_id,
+        }
+        if self._sink.resume_payload is not None:
+            dispatch_kwargs["resume_payload"] = self._sink.resume_payload
+
         with otel_span("impost.tool.invoke", tool=tool.name):
             try:
-                result: ToolResult = await self._gateway.dispatch(
-                    tool_module=spec.module,
-                    tool_name=spec.attr,
-                    logical_tool_name=spec.name,
-                    args_json=args_dict,
-                    capability=capability,
-                    principal=principal,
-                    run_id=self._sink.run_id,
-                )
+                result: ToolResult = await self._gateway.dispatch(**dispatch_kwargs)
             except PolicyDenied as denied:
                 await self._sink.fail_step(
                     step_id=step.id,
@@ -153,6 +158,28 @@ class RuntimeMediatedExecutor:
                 record_step_duration_ms((time.monotonic() - started) * 1000)
                 raise
         record_step_duration_ms((time.monotonic() - started) * 1000)
+
+        if result.interrupt is not None:
+            await self._sink.fail_step(
+                step_id=step.id,
+                error={
+                    "code": "interrupted",
+                    "message": result.interrupt.kind,
+                    "details": dict(result.interrupt.payload),
+                },
+            )
+            await self._sink.append_event(
+                kind="tool_finished",
+                payload={
+                    "name": tool.name,
+                    "status": "interrupted",
+                    "interrupt": result.interrupt.model_dump(),
+                },
+            )
+            raise InterruptRequest(
+                kind=result.interrupt.kind,
+                payload=dict(result.interrupt.payload),
+            )
 
         if result.error is not None:
             await self._sink.fail_step(step_id=step.id, error=result.error.model_dump())

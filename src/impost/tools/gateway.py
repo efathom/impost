@@ -121,6 +121,7 @@ class ToolGateway:
         principal: Principal | None = None,
         run_id: str | None = None,
         logical_tool_name: str | None = None,
+        resume_payload: dict[str, Any] | None = None,
     ) -> ToolResult:
         effective_name = logical_tool_name or tool_name
         if self._policy is not None and principal is not None:
@@ -165,6 +166,7 @@ class ToolGateway:
             args_json=args_json,
             capability=capability,
             timeout_s=effective_timeout,
+            resume_payload=resume_payload,
         )
         sandbox = self._policies.get(effective_name, self._policies.get(tool_name, self._sandbox))
         with otel_span("impost.tool.subprocess", tool=effective_name, module=tool_module):

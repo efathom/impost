@@ -18,7 +18,7 @@ from impost.wire.api import (
 )
 from impost.wire.events import EventKind, ImpostEvent
 from impost.wire.status import RunStatus, is_terminal_status
-from impost.wire.tools import ToolError, ToolResult, ToolResultHandle
+from impost.wire.tools import ToolError, ToolInterrupt, ToolResult, ToolResultHandle
 
 __all__ = [
     "AgentRegistration",
@@ -37,6 +37,7 @@ __all__ = [
     "SubmitToolOutputRequest",
     "Thread",
     "ToolError",
+    "ToolInterrupt",
     "ToolResult",
     "ToolResultHandle",
     "is_terminal_status",

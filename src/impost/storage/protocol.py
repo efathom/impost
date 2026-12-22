@@ -48,6 +48,7 @@ class RunRow(BaseModel):
     result_json: dict[str, Any] | None
     error_json: dict[str, Any] | None
     fencing_generation: int
+    reclaim_count: int = 0
     claimed_by_worker: str | None
     claimed_at: datetime | None
     last_heartbeat_at: datetime | None
@@ -89,6 +90,7 @@ class SagaRow(BaseModel):
     run_id: str
     status: str  # forward / compensating / compensated / compensation_failed
     created_at: datetime
+    updated_at: datetime | None = None
 
 
 class CompensationRow(BaseModel):
@@ -291,6 +293,7 @@ class IStorage(Protocol):
         idempotency_key: str | None,
         model: str | None = None,
         temperature: float | None = None,
+        enforce_single_in_flight: bool = False,
     ) -> RunRow:
         """Insert a queued run row.
 
@@ -394,7 +397,7 @@ class IStorage(Protocol):
         """
         ...
 
-    async def reclaim_run(self, *, run_id: str) -> None:
+    async def reclaim_run(self, *, run_id: str, max_reclaims: int | None = None) -> None:
         """Reclaim a stale run: status -> 'queued', bumps fencing_generation,
         clears claimed_by_worker.
 
@@ -427,6 +430,7 @@ class IStorage(Protocol):
         name: str,
         args_hash: str | None,
         input: dict[str, Any] | None,
+        expected_generation: int | None = None,
     ) -> StepRow:
         """Insert a step row in ``running`` state.
 
@@ -484,7 +488,14 @@ class IStorage(Protocol):
         ...
 
     # Events
-    async def append_event(self, *, run_id: str, kind: str, payload: dict[str, Any]) -> EventRow:
+    async def append_event(
+        self,
+        *,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        expected_generation: int | None = None,
+    ) -> EventRow:
         """Append an event to a run's event log.
 
         The backend assigns a monotonically increasing ``seq`` per run.
@@ -534,6 +545,7 @@ class IStorage(Protocol):
         source_run_id: str,
         checkpoint_id: str,
         new_run_id: str,
+        enforce_single_in_flight: bool = False,
     ) -> RunRow:
         """Clone a run from a checkpoint with the step ledger pre-populated.
 
@@ -676,7 +688,12 @@ class IStorage(Protocol):
 
     # Interrupts + HITL run-status transitions
     async def create_interrupt(
-        self, *, run_id: str, kind: str, payload: dict[str, Any]
+        self,
+        *,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        expected_generation: int | None = None,
     ) -> InterruptRow:
         """Insert a pending Interrupt row attached to a run.
 

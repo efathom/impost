@@ -17,6 +17,7 @@ class DispatchRequest(BaseModel):
     args_json: dict[str, Any]
     capability: str
     timeout_s: float = Field(gt=0.0)
+    resume_payload: dict[str, Any] | None = None
 
 
 class DispatchResponse(BaseModel):
