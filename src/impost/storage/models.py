@@ -95,6 +95,9 @@ class Run(Base):
     fencing_generation: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
+    reclaim_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     claimed_by_worker: Mapped[str | None] = mapped_column(String, nullable=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(
@@ -186,8 +189,12 @@ class Saga(Base):
     run_id: Mapped[str] = mapped_column(String, ForeignKey("runs.id"), nullable=False)
     status: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    __table_args__ = (UniqueConstraint("run_id", name="uq_sagas_run_id"),)
+    __table_args__ = (
+        UniqueConstraint("run_id", name="uq_sagas_run_id"),
+        Index("ix_sagas_status", "status"),
+    )
 
 
 class Compensation(Base):

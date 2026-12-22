@@ -130,6 +130,7 @@ class RuntimeSink:
             name=name,
             args_hash=args_hash,
             input=input,
+            expected_generation=self._gen,
         )
 
     async def complete_step(self, *, step_id: str, output: dict[str, Any]) -> None:
@@ -197,8 +198,15 @@ class RuntimeSink:
             },
         )
 
-    async def append_event(self, *, kind: str, payload: dict[str, Any]) -> EventRow:
-        return await self._storage.append_event(run_id=self._run_id, kind=kind, payload=payload)
+    async def append_event(
+        self, *, kind: str, payload: dict[str, Any], fenced: bool = True
+    ) -> EventRow:
+        return await self._storage.append_event(
+            run_id=self._run_id,
+            kind=kind,
+            payload=payload,
+            expected_generation=self._gen if fenced else None,
+        )
 
     async def get_cached_tool_invocation(
         self, *, idempotency_key: str, args_hash: str, cacheable: bool = True
@@ -279,7 +287,12 @@ class RuntimeSink:
 
     async def create_interrupt(self, *, kind: str, payload: dict[str, Any]) -> InterruptRow:
         """Persist a durable Interrupt row for the current run."""
-        return await self._storage.create_interrupt(run_id=self._run_id, kind=kind, payload=payload)
+        return await self._storage.create_interrupt(
+            run_id=self._run_id,
+            kind=kind,
+            payload=payload,
+            expected_generation=self._gen,
+        )
 
     async def set_run_requires_action(self) -> bool:
         """Transition the current run to status='requires_action' (fenced).

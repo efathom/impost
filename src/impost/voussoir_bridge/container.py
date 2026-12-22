@@ -74,6 +74,9 @@ def build_runtime_container(
         # factories use container.resolve(ToolRegistry).register(...) inside
         # the factory.
         ToolRegistry: registry,
+        # Expose RuntimeSink on the container so hosted agents/factories can
+        # read ``container.resolve(RuntimeSink).resume_payload`` on HITL resume.
+        RuntimeSink: sink,
     }
     if extra_bindings is not None:
         bindings.update(extra_bindings)

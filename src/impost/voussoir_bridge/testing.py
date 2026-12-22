@@ -178,7 +178,9 @@ class NoopRuntimeSink(RuntimeSink):
         # Always cache-miss so tests don't accidentally replay each other.
         return None
 
-    async def append_event(self, *, kind: str, payload: dict[str, Any]) -> EventRow:
+    async def append_event(
+        self, *, kind: str, payload: dict[str, Any], fenced: bool = True
+    ) -> EventRow:
         return EventRow(
             id="noop-event",
             run_id=self._run_id,

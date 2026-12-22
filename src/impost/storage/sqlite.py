@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from impost.errors import StorageError
+from impost.errors import FencingViolation, StorageError
 from impost.storage.models import (
     Agent,
     Base,
@@ -64,6 +64,9 @@ COORDINATOR_POLL_S = 1.0
 # historical ``api/routes/events._POLL_INTERVAL_S`` behaviour — 50ms — so
 # SQLite stream latency is unchanged; Postgres uses NOTIFY instead.
 _EVENTS_POLL_INTERVAL_S = 0.05
+
+# Default poison-pill reclaim limit (mirrors PostgresStorage).
+DEFAULT_MAX_RECLAIMS = 5
 
 # Policy-change poll cadence for SQLite. The admin CLI is a separate process
 # from the server, so even single-process deployments need this tick to notice
@@ -297,6 +300,7 @@ class SQLiteStorage:
         idempotency_key: str | None,
         model: str | None = None,
         temperature: float | None = None,
+        enforce_single_in_flight: bool = False,
     ) -> RunRow:
         if idempotency_key == "":
             raise StorageError("idempotency_key must not be empty")
@@ -305,6 +309,27 @@ class SQLiteStorage:
             if existing is not None:
                 return existing
         async with self._lock, self._session() as session:
+            if enforce_single_in_flight:
+                in_flight = (
+                    await session.execute(
+                        select(Run)
+                        .where(
+                            Run.thread_id == thread_id,
+                            Run.status.in_(RUN_NON_TERMINAL_STATUSES),
+                        )
+                        .order_by(Run.created_at.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if in_flight is not None:
+                    raise StorageError(
+                        "run already in flight on this thread",
+                        details={
+                            "code": "run_in_progress",
+                            "current_run_id": in_flight.id,
+                            "status": in_flight.status,
+                        },
+                    )
             row = Run(
                 id=id,
                 thread_id=thread_id,
@@ -315,6 +340,7 @@ class SQLiteStorage:
                 result_json=None,
                 error_json=None,
                 fencing_generation=0,
+                reclaim_count=0,
                 claimed_by_worker=None,
                 claimed_at=None,
                 last_heartbeat_at=None,
@@ -513,7 +539,8 @@ class SQLiteStorage:
             )
             return [RunRow.model_validate(r, from_attributes=True) for r in result.scalars().all()]
 
-    async def reclaim_run(self, *, run_id: str) -> None:
+    async def reclaim_run(self, *, run_id: str, max_reclaims: int | None = None) -> None:
+        cap = DEFAULT_MAX_RECLAIMS if max_reclaims is None else max_reclaims
         async with self._lock, self._session() as session:
             run = await session.get(Run, run_id)
             if run is None:
@@ -523,16 +550,24 @@ class SQLiteStorage:
                 # this call (worker completed/failed it concurrently). Idempotent
                 # no-op rather than resurrecting a finished run.
                 return
-            worker_id = run.claimed_by_worker
-            run.status = RunStatus.queued
+            run.reclaim_count = run.reclaim_count + 1
             run.fencing_generation = run.fencing_generation + 1
             run.claimed_by_worker = None
-            if worker_id is not None:
-                await session.execute(
-                    update(Worker)
-                    .where(Worker.id == worker_id, Worker.current_run_id == run_id)
-                    .values(current_run_id=None)
-                )
+            if cap > 0 and run.reclaim_count >= cap:
+                run.status = RunStatus.failed
+                run.error_json = {
+                    "type": "MaxReclaimsExceeded",
+                    "message": (
+                        f"run was reclaimed {run.reclaim_count} times "
+                        f"(limit {cap}); failing poison-pill run"
+                    ),
+                }
+                run.finished_at = datetime.now(tz=UTC)
+            else:
+                run.status = RunStatus.queued
+            await session.execute(
+                update(Worker).where(Worker.current_run_id == run_id).values(current_run_id=None)
+            )
             await session.commit()
 
     async def cancel_run(self, *, run_id: str) -> bool:
@@ -587,8 +622,20 @@ class SQLiteStorage:
         name: str,
         args_hash: str | None,
         input: dict[str, Any] | None,
+        expected_generation: int | None = None,
     ) -> StepRow:
         async with self._lock, self._session() as session:
+            if expected_generation is not None:
+                gen = (
+                    await session.execute(select(Run.fencing_generation).where(Run.id == run_id))
+                ).scalar_one_or_none()
+                if gen is None:
+                    raise StorageError(f"run {run_id!r} not found")
+                if gen != expected_generation:
+                    raise FencingViolation(
+                        f"start_step fenced out for run {run_id!r}: "
+                        f"expected gen={expected_generation}, actual gen={gen}"
+                    )
             result = await session.execute(
                 select(func.coalesce(func.max(Step.seq), 0)).where(Step.run_id == run_id)
             )
@@ -608,7 +655,13 @@ class SQLiteStorage:
                 finished_at=None,
             )
             session.add(row)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                raise StorageError(
+                    f"start_step failed for run_id={run_id!r}",
+                    details={"cause": str(exc.orig)},
+                ) from exc
             return StepRow.model_validate(row, from_attributes=True)
 
     async def complete_step(self, *, step_id: str, output: dict[str, Any]) -> None:
@@ -699,8 +752,26 @@ class SQLiteStorage:
 
     # ---------------- Events ----------------
 
-    async def append_event(self, *, run_id: str, kind: str, payload: dict[str, Any]) -> EventRow:
+    async def append_event(
+        self,
+        *,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        expected_generation: int | None = None,
+    ) -> EventRow:
         async with self._lock, self._session() as session:
+            if expected_generation is not None:
+                gen = (
+                    await session.execute(select(Run.fencing_generation).where(Run.id == run_id))
+                ).scalar_one_or_none()
+                if gen is None:
+                    raise StorageError(f"run {run_id!r} not found")
+                if gen != expected_generation:
+                    raise FencingViolation(
+                        f"append_event fenced out for run {run_id!r}: "
+                        f"expected gen={expected_generation}, actual gen={gen}"
+                    )
             result = await session.execute(
                 select(func.coalesce(func.max(Event.seq), 0)).where(Event.run_id == run_id)
             )
@@ -714,7 +785,13 @@ class SQLiteStorage:
                 created_at=datetime.now(tz=UTC),
             )
             session.add(row)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                raise StorageError(
+                    f"append_event failed for run_id={run_id!r}",
+                    details={"cause": str(exc.orig)},
+                ) from exc
             return EventRow.model_validate(row, from_attributes=True)
 
     async def read_events(self, *, run_id: str, from_seq: int = 0) -> list[EventRow]:
@@ -776,6 +853,7 @@ class SQLiteStorage:
         source_run_id: str,
         checkpoint_id: str,
         new_run_id: str,
+        enforce_single_in_flight: bool = False,
     ) -> RunRow:
         """Clone a run from a checkpoint with the step ledger pre-populated.
 
@@ -801,6 +879,28 @@ class SQLiteStorage:
             source = await session.get(Run, source_run_id)
             if source is None:
                 raise LookupError(f"run {source_run_id!r} not found; cannot replay")
+
+            if enforce_single_in_flight:
+                in_flight = (
+                    await session.execute(
+                        select(Run)
+                        .where(
+                            Run.thread_id == source.thread_id,
+                            Run.status.in_(RUN_NON_TERMINAL_STATUSES),
+                        )
+                        .order_by(Run.created_at.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if in_flight is not None:
+                    raise StorageError(
+                        "run already in flight on this thread",
+                        details={
+                            "code": "run_in_progress",
+                            "current_run_id": in_flight.id,
+                            "status": in_flight.status,
+                        },
+                    )
 
             after_step_seq = checkpoint.after_step_seq
             now = datetime.now(tz=UTC)
@@ -1059,7 +1159,78 @@ class SQLiteStorage:
             if row is None:
                 raise LookupError(f"saga {saga_id!r} not found")
             row.status = status
+            row.updated_at = datetime.now(tz=UTC)
             await session.commit()
+
+    async def list_sagas(self, *, status: str | None = None, limit: int = 100) -> list[SagaRow]:
+        limit = max(1, min(limit, 1000))
+        async with self._session() as session:
+            stmt = select(Saga)
+            if status is not None:
+                stmt = stmt.where(Saga.status == status)
+            rows = (
+                (await session.execute(stmt.order_by(Saga.created_at.desc()).limit(limit)))
+                .scalars()
+                .all()
+            )
+            return [SagaRow.model_validate(r, from_attributes=True) for r in rows]
+
+    async def find_stuck_compensating_sagas(self, *, stale_after_s: float = 120.0) -> list[SagaRow]:
+        cutoff = (datetime.now(tz=UTC) - timedelta(seconds=stale_after_s)).replace(tzinfo=None)
+        async with self._session() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(Saga).where(
+                            Saga.status == "compensating",
+                            func.coalesce(Saga.updated_at, Saga.created_at) < cutoff,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [SagaRow.model_validate(r, from_attributes=True) for r in rows]
+
+    async def reset_stale_in_progress_compensations(self, *, saga_id: str) -> int:
+        async with self._lock, self._session() as session:
+            res = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    update(Compensation)
+                    .where(
+                        Compensation.saga_id == saga_id,
+                        Compensation.status == "in_progress",
+                    )
+                    .values(status="pending")
+                ),
+            )
+            await session.commit()
+            return res.rowcount or 0
+
+    async def find_expired_interrupt_runs(self, *, interrupt_timeout_s: float) -> list[RunRow]:
+        cutoff = (datetime.now(tz=UTC) - timedelta(seconds=interrupt_timeout_s)).replace(
+            tzinfo=None
+        )
+        async with self._session() as session:
+            subq = (
+                select(Interrupt.run_id)
+                .where(Interrupt.status == "pending", Interrupt.created_at < cutoff)
+                .distinct()
+            )
+            rows = (
+                (
+                    await session.execute(
+                        select(Run).where(
+                            Run.status == RunStatus.requires_action,
+                            Run.id.in_(subq),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [RunRow.model_validate(r, from_attributes=True) for r in rows]
 
     async def reset_compensation(self, *, saga_id: str, step_seq: int) -> None:
         async with self._lock, self._session() as session:
@@ -1079,6 +1250,7 @@ class SQLiteStorage:
             if saga is None:
                 raise LookupError(f"saga {saga_id!r} not found")
             saga.status = "compensating"
+            saga.updated_at = datetime.now(tz=UTC)
             await session.commit()
 
     async def request_compensation(self, *, saga_id: str) -> int:
@@ -1102,15 +1274,32 @@ class SQLiteStorage:
                 row.status = "pending"
             if rows:
                 saga.status = "compensating"
+                saga.updated_at = datetime.now(tz=UTC)
             await session.commit()
             return len(rows)
 
     # ---------------- Interrupts + HITL run-status ----------------
 
     async def create_interrupt(
-        self, *, run_id: str, kind: str, payload: dict[str, Any]
+        self,
+        *,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        expected_generation: int | None = None,
     ) -> InterruptRow:
         async with self._lock, self._session() as session:
+            if expected_generation is not None:
+                gen = (
+                    await session.execute(select(Run.fencing_generation).where(Run.id == run_id))
+                ).scalar_one_or_none()
+                if gen is None:
+                    raise StorageError(f"run {run_id!r} not found")
+                if gen != expected_generation:
+                    raise FencingViolation(
+                        f"create_interrupt fenced out for run {run_id!r}: "
+                        f"expected gen={expected_generation}, actual gen={gen}"
+                    )
             row = Interrupt(
                 id=str(uuid4()),
                 run_id=run_id,

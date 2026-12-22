@@ -77,6 +77,10 @@ impost = "impost.cli.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/impost"]
+exclude = [
+  "src/impost/voussoir_bridge/testing.py",
+  "src/impost/voussoir_bridge/pytest_plugin.py",
+]
 
 [tool.hatch.build.targets.wheel.force-include]
 # Bundle alembic.ini into the wheel so `impost db upgrade` works after

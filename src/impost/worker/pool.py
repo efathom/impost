@@ -15,6 +15,7 @@ import structlog
 from impost.coordinator.lease import run_reaper_when_leader
 from impost.llm.registry import LLMProviderRegistry
 from impost.logging_setup import configure_logging
+from impost.observability.otel import flush_and_shutdown_otel
 from impost.policy.cache import PolicyCache
 from impost.policy.config import load_policy_config
 from impost.policy.registry import build_engine
@@ -132,7 +133,7 @@ async def run_one_worker(*, dsn: str, registry_path: Path) -> None:
         install_shutdown(stop)
 
         liveness_task = asyncio.create_task(
-            run_reaper_when_leader(storage=storage, stop=stop),
+            run_reaper_when_leader(storage=storage, stop=stop, gateway=gateway),
             name="impost-liveness",
         )
         heartbeat_task = asyncio.create_task(
@@ -197,6 +198,7 @@ async def run_one_worker(*, dsn: str, registry_path: Path) -> None:
             except Exception as exc:  # noqa: BLE001
                 _LOG.warning("llm_providers_close_failed", error=str(exc))
         await storage.close()
+        flush_and_shutdown_otel()
 
 
 async def _worker_heartbeat_loop(

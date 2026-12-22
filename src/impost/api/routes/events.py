@@ -83,11 +83,24 @@ async def stream_events(
         resource_id=run_id,
     )
 
-    return EventSourceResponse(_event_gen(storage, run_id, last_event_id or 0))
+    sse_limiter = getattr(request.app.state, "impost_sse_limiter", None)
+    if sse_limiter is not None and not sse_limiter.try_acquire():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="maximum concurrent SSE streams reached",
+        )
+
+    return EventSourceResponse(
+        _event_gen(storage, run_id, last_event_id or 0, sse_limiter=sse_limiter)
+    )
 
 
 async def _event_gen(
-    storage: IStorage, run_id: str, start_seq: int
+    storage: IStorage,
+    run_id: str,
+    start_seq: int,
+    *,
+    sse_limiter: object | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     """Wake on new events and yield SSE records until the run terminates.
 
@@ -135,7 +148,13 @@ async def _event_gen(
                 terminal_drain_polls += 1
     finally:
         stop.set()
-        # The listener may be suspended mid-iteration (yield or wait) when we
-        # leave this loop — explicitly close it so its finally releases the
-        # LISTEN connection deterministically instead of at GC.
-        await listener.aclose()
+        try:
+            # The listener may be suspended mid-iteration (yield or wait) when we
+            # leave this loop — explicitly close it so its finally releases the
+            # LISTEN subscription deterministically instead of at GC.
+            await listener.aclose()
+        finally:
+            if sse_limiter is not None:
+                release = getattr(sse_limiter, "release", None)
+                if callable(release):
+                    release()

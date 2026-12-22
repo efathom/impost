@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from impost.errors import StorageError
+from impost.errors import FencingViolation, StorageError
 from impost.storage.models import (
     Agent,
     Checkpoint,
@@ -81,6 +81,160 @@ _NOTIFY_IDLE_WAKE_S = 0.5
 COORDINATOR_POLL_S = 1.0
 
 
+# Default poison-pill reclaim limit: a run that stalls/crashes workers this
+# many times is marked failed (`MaxReclaimsExceeded`) rather than cycling forever.
+DEFAULT_MAX_RECLAIMS = 5
+
+# Postgres NOTIFY channel names are capped at NAMEDATALEN - 1 (63 bytes).
+_PG_MAX_CHANNEL_BYTES = 63
+
+
+class _EventNotifyMultiplexer:
+    """Multiplexes per-run Postgres ``LISTEN`` channels over ONE connection.
+
+    Without multiplexing, each concurrent SSE client checks out a dedicated
+    connection from SQLAlchemy's default pool (5 + 10 overflow), so ~15 open
+    streams exhaust the entire pool. With this multiplexer, any number of
+    concurrent ``listen_for_run_events`` subscribers share a single dedicated
+    asyncpg connection, reference-counted per channel, with automatic
+    reconnection and subscriber wake-up on disconnect.
+    """
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._engine = engine
+        self._lock = asyncio.Lock()
+        self._raw_conn: Any = None
+        self._asyncpg_conn: Any = None
+        self._channels: dict[str, set[asyncio.Queue[str]]] = {}
+        self._callbacks: dict[str, Any] = {}
+        self._closed = False
+        self._reconnect_task: asyncio.Task[None] | None = None
+
+    def _make_callback(self, channel: str) -> Any:
+        def _on_notify(_conn: Any, _pid: int, _ch: str, payload: str) -> None:
+            for q in list(self._channels.get(channel, ())):
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(payload)
+
+        return _on_notify
+
+    def _on_terminate(self, _conn: Any) -> None:
+        if self._closed:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = loop.create_task(self._reconnect_after_drop())
+
+    async def _ensure_connected_locked(self) -> Any:
+        if self._asyncpg_conn is not None:
+            return self._asyncpg_conn
+        raw_conn = await self._engine.raw_connection()
+        asyncpg_conn: Any = raw_conn.driver_connection
+        if asyncpg_conn is None:
+            raw_conn.close()
+            raise RuntimeError(
+                "PostgresStorage event multiplexer requires asyncpg driver — "
+                "raw connection has no driver_connection"
+            )
+        if hasattr(asyncpg_conn, "add_termination_listener"):
+            asyncpg_conn.add_termination_listener(self._on_terminate)
+        self._raw_conn = raw_conn
+        self._asyncpg_conn = asyncpg_conn
+        return asyncpg_conn
+
+    def _drop_connection_locked(self, *, invalidate: bool) -> None:
+        raw_conn = self._raw_conn
+        asyncpg_conn = self._asyncpg_conn
+        self._raw_conn = None
+        self._asyncpg_conn = None
+        if asyncpg_conn is not None and hasattr(asyncpg_conn, "remove_termination_listener"):
+            with contextlib.suppress(BaseException):
+                asyncpg_conn.remove_termination_listener(self._on_terminate)
+        if raw_conn is not None:
+            if invalidate:
+                with contextlib.suppress(BaseException):
+                    raw_conn.invalidate()
+            with contextlib.suppress(BaseException):
+                raw_conn.close()
+
+    async def _reconnect_after_drop(self) -> None:
+        async with self._lock:
+            self._drop_connection_locked(invalidate=True)
+        while not self._closed:
+            async with self._lock:
+                if not self._channels:
+                    return
+                try:
+                    asyncpg_conn = await self._ensure_connected_locked()
+                    for ch, cb in list(self._callbacks.items()):
+                        await asyncpg_conn.add_listener(ch, cb)
+                    # Wake all subscribers so any events missed during disconnect
+                    # are immediately re-read from storage.
+                    for queues in list(self._channels.values()):
+                        for q in list(queues):
+                            with contextlib.suppress(asyncio.QueueFull):
+                                q.put_nowait("")
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    _LOG.warning("event_multiplexer_reconnect_failed", error=str(exc))
+                    self._drop_connection_locked(invalidate=True)
+            await asyncio.sleep(1.0)
+
+    async def subscribe(self, channel: str) -> asyncio.Queue[str]:
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=_NOTIFY_QUEUE_MAXSIZE)
+        async with self._lock:
+            if self._closed:
+                raise RuntimeError("PostgresStorage event multiplexer is closed")
+            asyncpg_conn = await self._ensure_connected_locked()
+            subscribers = self._channels.get(channel)
+            if subscribers is None:
+                cb = self._make_callback(channel)
+                await asyncpg_conn.add_listener(channel, cb)
+                self._channels[channel] = {queue}
+                self._callbacks[channel] = cb
+            else:
+                subscribers.add(queue)
+        return queue
+
+    async def unsubscribe(self, channel: str, queue: asyncio.Queue[str]) -> None:
+        async with self._lock:
+            subscribers = self._channels.get(channel)
+            if subscribers is None:
+                return
+            subscribers.discard(queue)
+            if subscribers:
+                return
+            del self._channels[channel]
+            cb = self._callbacks.pop(channel, None)
+            if cb is not None and self._asyncpg_conn is not None:
+                try:
+                    await asyncio.shield(self._asyncpg_conn.remove_listener(channel, cb))
+                except BaseException:
+                    _LOG.warning("event_multiplexer_remove_listener_failed", channel=channel)
+                    self._drop_connection_locked(invalidate=True)
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._reconnect_task
+        async with self._lock:
+            removed_all = True
+            if self._asyncpg_conn is not None:
+                for ch, cb in list(self._callbacks.items()):
+                    try:
+                        await asyncio.shield(self._asyncpg_conn.remove_listener(ch, cb))
+                    except BaseException:
+                        removed_all = False
+            self._channels.clear()
+            self._callbacks.clear()
+            self._drop_connection_locked(invalidate=not removed_all)
+
+
 class PostgresStorage:
     """Postgres-backed storage. Production backend.
 
@@ -96,14 +250,19 @@ class PostgresStorage:
         self._dsn = dsn
         self._engine: AsyncEngine | None = None
         self._sessionmaker: async_sessionmaker[AsyncSession] | None = None
+        self._event_mux: _EventNotifyMultiplexer | None = None
 
     async def initialize(self) -> None:
         if self._engine is not None:
             return
         self._engine = create_async_engine(self._dsn, future=True, pool_pre_ping=True)
         self._sessionmaker = async_sessionmaker(self._engine, expire_on_commit=False)
+        self._event_mux = _EventNotifyMultiplexer(self._engine)
 
     async def close(self) -> None:
+        if self._event_mux is not None:
+            await self._event_mux.close()
+            self._event_mux = None
         if self._engine is not None:
             await self._engine.dispose()
             self._engine = None
@@ -298,6 +457,7 @@ class PostgresStorage:
         idempotency_key: str | None,
         model: str | None = None,
         temperature: float | None = None,
+        enforce_single_in_flight: bool = False,
     ) -> RunRow:
         if idempotency_key == "":
             raise StorageError("idempotency_key must not be empty")
@@ -306,6 +466,31 @@ class PostgresStorage:
             if existing is not None:
                 return existing
         async with self._session() as session:
+            if enforce_single_in_flight:
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                    {"k": f"thread_run:{thread_id}"},
+                )
+                in_flight = (
+                    await session.execute(
+                        select(Run)
+                        .where(
+                            Run.thread_id == thread_id,
+                            Run.status.in_(RUN_NON_TERMINAL_STATUSES),
+                        )
+                        .order_by(Run.created_at.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if in_flight is not None:
+                    raise StorageError(
+                        "run already in flight on this thread",
+                        details={
+                            "code": "run_in_progress",
+                            "current_run_id": in_flight.id,
+                            "status": in_flight.status,
+                        },
+                    )
             row = Run(
                 id=id,
                 thread_id=thread_id,
@@ -316,6 +501,7 @@ class PostgresStorage:
                 result_json=None,
                 error_json=None,
                 fencing_generation=0,
+                reclaim_count=0,
                 claimed_by_worker=None,
                 claimed_at=None,
                 last_heartbeat_at=None,
@@ -332,16 +518,9 @@ class PostgresStorage:
                 await session.commit()
             except IntegrityError as exc:
                 if idempotency_key is not None:
-                    # Concurrent create won the race — return its row instead
-                    # of surfacing the unique-constraint violation.
                     winner = await self._get_run_by_idempotency_key(thread_id, idempotency_key)
                     if winner is not None:
                         return winner
-                # FK violation when thread_id / agent_id does not name a
-                # registered row (or PK collision on a re-used run id).
-                # Translate to StorageError so callers (e.g. the
-                # /threads/{tid}/runs route) can distinguish user input
-                # errors from genuine storage faults.
                 raise StorageError(
                     f"create_run failed: thread_id={thread_id!r} or agent_id={agent_id!r} invalid",
                     details={"cause": str(exc.orig)},
@@ -557,7 +736,8 @@ class PostgresStorage:
             )
             return [RunRow.model_validate(r, from_attributes=True) for r in result.scalars().all()]
 
-    async def reclaim_run(self, *, run_id: str) -> None:
+    async def reclaim_run(self, *, run_id: str, max_reclaims: int | None = None) -> None:
+        cap = DEFAULT_MAX_RECLAIMS if max_reclaims is None else max_reclaims
         async with self._session() as session, session.begin():
             # Lock the run row FOR UPDATE so READ COMMITTED cannot resurrect
             # a run that transitioned to completed/failed/cancelled concurrently.
@@ -568,9 +748,21 @@ class PostgresStorage:
                 raise LookupError(f"run {run_id!r} not found; cannot reclaim")
             if run.status != RunStatus.running:
                 return  # Run transitioned to terminal/paused state during the scan window.
-            run.status = RunStatus.queued
+            run.reclaim_count = run.reclaim_count + 1
             run.fencing_generation = run.fencing_generation + 1
             run.claimed_by_worker = None
+            if cap > 0 and run.reclaim_count >= cap:
+                run.status = RunStatus.failed
+                run.error_json = {
+                    "type": "MaxReclaimsExceeded",
+                    "message": (
+                        f"run was reclaimed {run.reclaim_count} times "
+                        f"(limit {cap}); failing poison-pill run"
+                    ),
+                }
+                run.finished_at = datetime.now(tz=UTC)
+            else:
+                run.status = RunStatus.queued
             await session.execute(
                 update(Worker).where(Worker.current_run_id == run_id).values(current_run_id=None)
             )
@@ -626,9 +818,23 @@ class PostgresStorage:
         name: str,
         args_hash: str | None,
         input: dict[str, Any] | None,
+        expected_generation: int | None = None,
     ) -> StepRow:
         async with self._session() as session:
             async with session.begin():
+                if expected_generation is not None:
+                    gen = (
+                        await session.execute(
+                            select(Run.fencing_generation).where(Run.id == run_id)
+                        )
+                    ).scalar_one_or_none()
+                    if gen is None:
+                        raise StorageError(f"run {run_id!r} not found")
+                    if gen != expected_generation:
+                        raise FencingViolation(
+                            f"start_step fenced out for run {run_id!r}: "
+                            f"expected gen={expected_generation}, actual gen={gen}"
+                        )
                 # Per-parent advisory lock so concurrent appends serialize the
                 # SELECT MAX(seq) + INSERT pair. Released on commit/rollback.
                 await session.execute(
@@ -654,6 +860,13 @@ class PostgresStorage:
                     finished_at=None,
                 )
                 session.add(row)
+                try:
+                    await session.flush()
+                except IntegrityError as exc:
+                    raise StorageError(
+                        f"start_step failed for run_id={run_id!r}",
+                        details={"cause": str(exc.orig)},
+                    ) from exc
             return StepRow.model_validate(row, from_attributes=True)
 
     async def complete_step(self, *, step_id: str, output: dict[str, Any]) -> None:
@@ -744,9 +957,29 @@ class PostgresStorage:
 
     # ---------------- Events ----------------
 
-    async def append_event(self, *, run_id: str, kind: str, payload: dict[str, Any]) -> EventRow:
+    async def append_event(
+        self,
+        *,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        expected_generation: int | None = None,
+    ) -> EventRow:
         async with self._session() as session:
             async with session.begin():
+                if expected_generation is not None:
+                    gen = (
+                        await session.execute(
+                            select(Run.fencing_generation).where(Run.id == run_id)
+                        )
+                    ).scalar_one_or_none()
+                    if gen is None:
+                        raise StorageError(f"run {run_id!r} not found")
+                    if gen != expected_generation:
+                        raise FencingViolation(
+                            f"append_event fenced out for run {run_id!r}: "
+                            f"expected gen={expected_generation}, actual gen={gen}"
+                        )
                 # Per-parent advisory lock so concurrent appends serialize the
                 # SELECT MAX(seq) + INSERT pair. Released on commit/rollback.
                 await session.execute(
@@ -766,6 +999,13 @@ class PostgresStorage:
                     created_at=datetime.now(tz=UTC),
                 )
                 session.add(row)
+                try:
+                    await session.flush()
+                except IntegrityError as exc:
+                    raise StorageError(
+                        f"append_event failed for run_id={run_id!r}",
+                        details={"cause": str(exc.orig)},
+                    ) from exc
             return EventRow.model_validate(row, from_attributes=True)
 
     async def read_events(self, *, run_id: str, from_seq: int = 0) -> list[EventRow]:
@@ -828,6 +1068,7 @@ class PostgresStorage:
         source_run_id: str,
         checkpoint_id: str,
         new_run_id: str,
+        enforce_single_in_flight: bool = False,
     ) -> RunRow:
         """Clone a run from a checkpoint with the step ledger pre-populated.
 
@@ -853,6 +1094,32 @@ class PostgresStorage:
             source = await session.get(Run, source_run_id)
             if source is None:
                 raise LookupError(f"run {source_run_id!r} not found; cannot replay")
+
+            if enforce_single_in_flight:
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                    {"k": f"thread_run:{source.thread_id}"},
+                )
+                in_flight = (
+                    await session.execute(
+                        select(Run)
+                        .where(
+                            Run.thread_id == source.thread_id,
+                            Run.status.in_(RUN_NON_TERMINAL_STATUSES),
+                        )
+                        .order_by(Run.created_at.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if in_flight is not None:
+                    raise StorageError(
+                        "run already in flight on this thread",
+                        details={
+                            "code": "run_in_progress",
+                            "current_run_id": in_flight.id,
+                            "status": in_flight.status,
+                        },
+                    )
 
             after_step_seq = checkpoint.after_step_seq
             now = datetime.now(tz=UTC)
@@ -1122,6 +1389,78 @@ class PostgresStorage:
             if row is None:
                 raise LookupError(f"saga {saga_id!r} not found")
             row.status = status
+            row.updated_at = datetime.now(tz=UTC)
+
+    async def list_sagas(self, *, status: str | None = None, limit: int = 100) -> list[SagaRow]:
+        limit = max(1, min(limit, 1000))
+        async with self._session() as session:
+            stmt = select(Saga)
+            if status is not None:
+                stmt = stmt.where(Saga.status == status)
+            rows = (
+                (await session.execute(stmt.order_by(Saga.created_at.desc()).limit(limit)))
+                .scalars()
+                .all()
+            )
+            return [SagaRow.model_validate(r, from_attributes=True) for r in rows]
+
+    async def find_stuck_compensating_sagas(self, *, stale_after_s: float = 120.0) -> list[SagaRow]:
+        cutoff = text("now() - make_interval(secs => :stale_s)").bindparams(
+            bindparam("stale_s", value=stale_after_s)
+        )
+        async with self._session() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(Saga).where(
+                            Saga.status == "compensating",
+                            func.coalesce(Saga.updated_at, Saga.created_at) < cutoff,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [SagaRow.model_validate(r, from_attributes=True) for r in rows]
+
+    async def reset_stale_in_progress_compensations(self, *, saga_id: str) -> int:
+        async with self._session() as session, session.begin():
+            res = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    update(Compensation)
+                    .where(
+                        Compensation.saga_id == saga_id,
+                        Compensation.status == "in_progress",
+                    )
+                    .values(status="pending")
+                ),
+            )
+            return res.rowcount or 0
+
+    async def find_expired_interrupt_runs(self, *, interrupt_timeout_s: float) -> list[RunRow]:
+        cutoff = text("now() - make_interval(secs => :timeout_s)").bindparams(
+            bindparam("timeout_s", value=interrupt_timeout_s)
+        )
+        async with self._session() as session:
+            subq = (
+                select(Interrupt.run_id)
+                .where(Interrupt.status == "pending", Interrupt.created_at < cutoff)
+                .distinct()
+            )
+            rows = (
+                (
+                    await session.execute(
+                        select(Run).where(
+                            Run.status == RunStatus.requires_action,
+                            Run.id.in_(subq),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [RunRow.model_validate(r, from_attributes=True) for r in rows]
 
     async def reset_compensation(self, *, saga_id: str, step_seq: int) -> None:
         async with self._session() as session, session.begin():
@@ -1150,6 +1489,7 @@ class PostgresStorage:
             if saga is None:
                 raise LookupError(f"saga {saga_id!r} not found")
             saga.status = "compensating"
+            saga.updated_at = datetime.now(tz=UTC)
 
     async def request_compensation(self, *, saga_id: str) -> int:
         async with self._session() as session, session.begin():
@@ -1176,14 +1516,31 @@ class PostgresStorage:
                 row.status = "pending"
             if rows:
                 saga.status = "compensating"
+                saga.updated_at = datetime.now(tz=UTC)
             return len(rows)
 
     # ---------------- Interrupts + HITL run-status ----------------
 
     async def create_interrupt(
-        self, *, run_id: str, kind: str, payload: dict[str, Any]
+        self,
+        *,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        expected_generation: int | None = None,
     ) -> InterruptRow:
         async with self._session() as session:
+            if expected_generation is not None:
+                gen = (
+                    await session.execute(select(Run.fencing_generation).where(Run.id == run_id))
+                ).scalar_one_or_none()
+                if gen is None:
+                    raise StorageError(f"run {run_id!r} not found")
+                if gen != expected_generation:
+                    raise FencingViolation(
+                        f"create_interrupt fenced out for run {run_id!r}: "
+                        f"expected gen={expected_generation}, actual gen={gen}"
+                    )
             row = Interrupt(
                 id=str(uuid4()),
                 run_id=run_id,
@@ -2049,14 +2406,62 @@ class PostgresStorage:
     async def listen_for_run_events(
         self, *, run_id: str, stop: asyncio.Event
     ) -> AsyncIterator[str]:
-        """Yield on new events for a run via the ``runs_events_<run_id>`` NOTIFY channel."""
-        async for signal in self._listen_channel(
-            channel=f"runs_events_{run_id}",
-            stop=stop,
-            idle_wake_s=_NOTIFY_IDLE_WAKE_S,
-            initial_wake=True,
-        ):
-            yield signal
+        """Yield on new events for a run via the shared event multiplexer.
+
+        All concurrent SSE streams share ONE Postgres LISTEN connection via
+        ``_EventNotifyMultiplexer`` instead of checking out a pool connection
+        per client. Falls back to idle-interval polling if ``run_id`` exceeds
+        Postgres's 63-byte channel identifier limit.
+        """
+        if self._engine is None or self._event_mux is None:
+            raise RuntimeError("PostgresStorage not initialized")
+
+        channel = f"runs_events_{run_id}"
+        if len(channel.encode("utf-8")) > _PG_MAX_CHANNEL_BYTES:
+            if not stop.is_set():
+                yield ""
+            while not stop.is_set():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=_NOTIFY_IDLE_WAKE_S)
+                if not stop.is_set():
+                    yield ""
+            return
+
+        queue = await self._event_mux.subscribe(channel)
+        try:
+            if not stop.is_set():
+                yield ""
+            while not stop.is_set():
+                get_task: asyncio.Task[str] = asyncio.create_task(queue.get())
+                stop_task: asyncio.Task[bool] = asyncio.create_task(stop.wait())
+                wake_task: asyncio.Task[None] = asyncio.create_task(
+                    asyncio.sleep(_NOTIFY_IDLE_WAKE_S)
+                )
+                waiters: set[asyncio.Task[Any]] = {get_task, stop_task, wake_task}
+                try:
+                    done, pending = await asyncio.wait(
+                        waiters,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except BaseException:
+                    for t in waiters:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*waiters, return_exceptions=True)
+                    raise
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if stop_task in done:
+                    break
+                if get_task in done:
+                    yield get_task.result()
+                else:
+                    yield ""
+        finally:
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(self._event_mux.unsubscribe(channel, queue))
 
     async def listen_for_policy_changes(self, *, stop: asyncio.Event) -> AsyncIterator[str]:
         """LISTEN on the global ``policies_changed`` channel (migration 0009)."""

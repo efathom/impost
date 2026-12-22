@@ -231,7 +231,41 @@ def run_replay(
 
 @admin.group("saga")
 def saga_group() -> None:
-    """Saga management: force compensation."""
+    """Saga management: list / force compensation."""
+
+
+@saga_group.command("list")
+@click.option(
+    "--status",
+    "saga_status",
+    default=None,
+    type=click.Choice(["forward", "compensating", "compensated", "compensation_failed"]),
+    help="Filter by saga status.",
+)
+@click.option("--limit", default=50, show_default=True, type=click.IntRange(1, 1000))
+@click.option("--dsn", envvar="IMPOST_DSN", default=_DEFAULT_DSN, show_default=True, help=_DSN_HELP)
+def saga_list(saga_status: str | None, limit: int, dsn: str) -> None:
+    """List sagas (id / run_id / status / created_at)."""
+
+    async def go() -> None:
+        storage = build_storage(dsn)
+        await storage.initialize()
+        try:
+            if not hasattr(storage, "list_sagas"):
+                raise click.ClickException("active storage backend does not support saga listing")
+            rows = await storage.list_sagas(status=saga_status, limit=limit)
+            if not rows:
+                click.echo("no sagas")
+                return
+            click.echo(f"{'SAGA_ID':<38} {'RUN_ID':<38} {'STATUS':<20} CREATED_AT")
+            for row in rows:
+                click.echo(
+                    f"{row.id:<38} {row.run_id:<38} {row.status:<20} {row.created_at.isoformat()}"
+                )
+        finally:
+            await storage.close()
+
+    asyncio.run(go())
 
 
 @saga_group.command("compensate")

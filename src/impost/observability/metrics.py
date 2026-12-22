@@ -16,14 +16,10 @@ except ImportError:  # pragma: no cover
     metrics = None  # type: ignore[assignment]
 
 
-# ``IMPOST_OTEL_DISABLED`` suppresses metrics as well as spans -- otel.py has
-# always documented the flag as covering both, but metrics were built
-# unconditionally at import, so the flag silently only muted tracing. Read at
-# import time to match how the instruments are created; a process that wants
-# to toggle it must set the variable before importing impost.
-_ENABLED = metrics is not None and not otel_disabled()
-
-_meter = metrics.get_meter("impost") if _ENABLED else None
+# Instruments are bound to OpenTelemetry's proxy meter at import time; every
+# emission helper checks ``otel_disabled()`` dynamically so toggling
+# ``IMPOST_OTEL_DISABLED`` after import behaves identically to ``otel.py``.
+_meter = metrics.get_meter("impost") if metrics is not None else None
 
 RUNS_QUEUED = (
     _meter.create_up_down_counter(
@@ -95,43 +91,43 @@ SAGA_COMPENSATIONS_FIRED = (
 
 
 # Guarded emission helpers. Every metric above is ``None`` when OTel is not
-# installed/initialised; call sites use these so they never need to branch
-# on ``is not None`` themselves.
+# installed/initialised, and ``otel_disabled()`` is checked dynamically on
+# every call so toggling ``IMPOST_OTEL_DISABLED`` takes effect immediately.
 def inc_runs_queued(n: int = 1) -> None:
-    if RUNS_QUEUED is not None:
+    if not otel_disabled() and RUNS_QUEUED is not None:
         RUNS_QUEUED.add(n)
 
 
 def inc_runs_running(n: int = 1) -> None:
-    if RUNS_RUNNING is not None:
+    if not otel_disabled() and RUNS_RUNNING is not None:
         RUNS_RUNNING.add(n)
 
 
 def inc_runs_completed(n: int = 1) -> None:
-    if RUNS_COMPLETED is not None:
+    if not otel_disabled() and RUNS_COMPLETED is not None:
         RUNS_COMPLETED.add(n)
 
 
 def record_run_duration_ms(ms: float) -> None:
-    if RUN_DURATION_MS is not None:
+    if not otel_disabled() and RUN_DURATION_MS is not None:
         RUN_DURATION_MS.record(ms)
 
 
 def record_step_duration_ms(ms: float) -> None:
-    if STEP_DURATION_MS is not None:
+    if not otel_disabled() and STEP_DURATION_MS is not None:
         STEP_DURATION_MS.record(ms)
 
 
 def record_worker_heartbeat_latency_ms(ms: float) -> None:
-    if WORKER_HEARTBEAT_LATENCY_MS is not None:
+    if not otel_disabled() and WORKER_HEARTBEAT_LATENCY_MS is not None:
         WORKER_HEARTBEAT_LATENCY_MS.record(ms)
 
 
 def inc_replay_steps_short_circuited(n: int = 1) -> None:
-    if REPLAY_STEPS_SHORT_CIRCUITED is not None:
+    if not otel_disabled() and REPLAY_STEPS_SHORT_CIRCUITED is not None:
         REPLAY_STEPS_SHORT_CIRCUITED.add(n)
 
 
 def inc_saga_compensations_fired(n: int = 1) -> None:
-    if SAGA_COMPENSATIONS_FIRED is not None:
+    if not otel_disabled() and SAGA_COMPENSATIONS_FIRED is not None:
         SAGA_COMPENSATIONS_FIRED.add(n)

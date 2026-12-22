@@ -14,11 +14,30 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
+import os
 import sys
 import traceback
+from collections.abc import Mapping
 
 from impost.tools.wire import DispatchRequest, DispatchResponse
-from impost.wire.tools import ToolError, ToolResult
+from impost.wire.tools import ToolError, ToolInterrupt, ToolResult
+
+RESUME_PAYLOAD_ENV = "IMPOST_RESUME_PAYLOAD"
+
+
+def _extract_interrupt(exc: BaseException) -> ToolInterrupt | None:
+    """Detect framework InterruptRequest exceptions by duck-typing.
+
+    Avoids importing voussoir (or any agent framework) inside ``impost.tools``.
+    """
+    if type(exc).__name__ != "InterruptRequest":
+        return None
+    kind = getattr(exc, "kind", None)
+    payload = getattr(exc, "payload", None)
+    if not isinstance(kind, str) or not isinstance(payload, Mapping):
+        return None
+    return ToolInterrupt(kind=kind, payload=dict(payload))
 
 
 async def _run() -> int:
@@ -29,6 +48,11 @@ async def _run() -> int:
         result = ToolResult(error=ToolError(code="malformed_request", message=str(exc)))
         sys.stdout.write(DispatchResponse(result=result.model_dump()).model_dump_json())
         return 2
+
+    if request.resume_payload is not None:
+        os.environ[RESUME_PAYLOAD_ENV] = json.dumps(request.resume_payload)
+    else:
+        os.environ.pop(RESUME_PAYLOAD_ENV, None)
 
     try:
         module = importlib.import_module(request.tool_module)
@@ -50,13 +74,17 @@ async def _run() -> int:
             )
         )
     except Exception as exc:
-        result = ToolResult(
-            error=ToolError(
-                code="tool_exception",
-                message=str(exc),
-                details={"traceback": traceback.format_exc()},
+        interrupt = _extract_interrupt(exc)
+        if interrupt is not None:
+            result = ToolResult(interrupt=interrupt)
+        else:
+            result = ToolResult(
+                error=ToolError(
+                    code="tool_exception",
+                    message=str(exc),
+                    details={"traceback": traceback.format_exc()},
+                )
             )
-        )
 
     try:
         serialized = DispatchResponse(result=result.model_dump(mode="json")).model_dump_json()

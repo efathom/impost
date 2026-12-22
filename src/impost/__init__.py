@@ -5,6 +5,8 @@ from __future__ import annotations
 from impost.errors import (
     FencingViolation,
     ImpostError,
+    PolicyConfigError,
+    PolicyDenied,
     ReplayInconsistency,
     StorageError,
     ToolDispatchError,
@@ -23,6 +25,8 @@ __all__ = [
     "IStorage",
     "ImpostError",
     "ImpostEvent",
+    "PolicyConfigError",
+    "PolicyDenied",
     "ReplayInconsistency",
     "RunStatus",
     "SQLiteStorage",

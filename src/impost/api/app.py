@@ -15,6 +15,7 @@ from impost.api.deps import get_storage, set_global_storage
 from impost.api.ratelimit import RateLimitConfig, RateLimiter, RateLimitMiddleware
 from impost.api.routes import agents, events, messages, runs, threads
 from impost.auth.protocol import IKeyProvider
+from impost.observability.otel import flush_and_shutdown_otel
 from impost.policy.cache import PolicyCache
 from impost.policy.config import PolicyConfig
 from impost.policy.registry import build_engine
@@ -34,6 +35,31 @@ def _resolve_app_version() -> str:
         return "0.0.0+local"
 
 
+DEFAULT_MAX_SSE_STREAMS = 256
+
+
+class SSEStreamLimiter:
+    """Bounds concurrent open SSE streams per FastAPI app instance."""
+
+    def __init__(self, max_streams: int) -> None:
+        self._max_streams = max_streams
+        self._active = 0
+
+    @property
+    def active(self) -> int:
+        return self._active
+
+    def try_acquire(self) -> bool:
+        if self._active >= self._max_streams:
+            return False
+        self._active += 1
+        return True
+
+    def release(self) -> None:
+        if self._active > 0:
+            self._active -= 1
+
+
 def create_app(
     *,
     dsn: str | None = None,
@@ -43,6 +69,7 @@ def create_app(
     rate_limit: RateLimitConfig | None = None,
     extra_routers: Sequence[APIRouter] | None = None,
     policy_config: PolicyConfig | None = None,
+    max_sse_streams: int | None = DEFAULT_MAX_SSE_STREAMS,
 ) -> FastAPI:
     """Build a FastAPI app with lifespan-managed storage + auth wiring.
 
@@ -111,11 +138,15 @@ def create_app(
                 app.state.impost_storage = None
                 set_global_storage(None)
                 await owned_storage.close()
+            flush_and_shutdown_otel(shutdown=False)
 
     app = FastAPI(title="impost", version=_resolve_app_version(), lifespan=lifespan)
     # Bind auth eagerly onto app.state so sub-app mounts (which do not run
     # child lifespans in Starlette) never silently fail open.
     configure_app_auth(app, key_provider=key_provider, strict=strict_auth)
+    app.state.impost_sse_limiter = (
+        SSEStreamLimiter(max_sse_streams) if max_sse_streams is not None else None
+    )
 
     if rate_limit is not None:
         app.add_middleware(RateLimitMiddleware, limiter=limiter)
