@@ -6,6 +6,7 @@ import hashlib
 import json
 from typing import Any
 
+from impost.auth.protocol import Principal
 from impost.errors import FencingViolation, ReplayInconsistency
 from impost.storage.protocol import EventRow, InterruptRow, IStorage, SagaRow, StepRow
 
@@ -78,6 +79,7 @@ class RuntimeSink:
         run_id: str,
         expected_generation: int,
         resume_payload: dict[str, Any] | None = None,
+        principal: Principal | None = None,
     ) -> None:
         self._storage = storage
         self._run_id = run_id
@@ -86,6 +88,7 @@ class RuntimeSink:
         # claim. The worker reads it from storage before building the sink so
         # bridge components can hand it back to the agent that paused.
         self._resume_payload = resume_payload
+        self._principal = principal
         # Number of mediated cache lookups this session (hits AND misses).
         # Every mediated call — chat/stream/invoke — consumes exactly one
         # replay position, so the counter stays aligned with the steps ledger
@@ -99,6 +102,11 @@ class RuntimeSink:
     @property
     def run_id(self) -> str:
         return self._run_id
+
+    @property
+    def principal(self) -> Principal | None:
+        """Resolved impost Principal for this run's owning thread, if any."""
+        return self._principal
 
     @property
     def resume_payload(self) -> dict[str, Any] | None:
@@ -167,7 +175,12 @@ class RuntimeSink:
         position = self._session_calls
         if position > self._initial_completed_steps:
             return
-        recorded = await self._storage.get_step_at_seq(run_id=self._run_id, seq=position)
+        if hasattr(self._storage, "get_completed_step_at_position"):
+            recorded = await self._storage.get_completed_step_at_position(
+                run_id=self._run_id, position=position
+            )
+        else:
+            recorded = await self._storage.get_step_at_seq(run_id=self._run_id, seq=position)
         if recorded is None or recorded.status != "completed":
             return
         if recorded.args_hash == args_hash:

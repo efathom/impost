@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class DispatchRequest(BaseModel):
@@ -16,7 +16,7 @@ class DispatchRequest(BaseModel):
     tool_name: str
     args_json: dict[str, Any]
     capability: str
-    timeout_s: float
+    timeout_s: float = Field(gt=0.0)
 
 
 class DispatchResponse(BaseModel):

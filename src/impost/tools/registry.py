@@ -53,7 +53,9 @@ class ToolRegistry:
         """
         registry = cls()
         doc = yaml.safe_load(path.read_text()) or {}
-        for entry in doc.get("tools", []):
+        if not isinstance(doc, dict):
+            raise ValueError(f"impost config {path} must be a YAML mapping")
+        for entry in doc.get("tools") or []:
             spec = ToolDispatchSpec.model_validate(entry)
             registry.register(
                 name=spec.name,

@@ -60,12 +60,20 @@ class LLMProviderRegistry:
     def from_yaml(cls, path: Path) -> LLMProviderRegistry:
         registry = cls()
         doc = yaml.safe_load(path.read_text()) or {}
-        for entry in doc.get("llm_providers", []):
+        if not isinstance(doc, dict):
+            raise ValueError(f"impost config {path} must be a YAML mapping")
+        for entry in doc.get("llm_providers") or []:
             spec = LLMProviderSpec.model_validate(entry)
             module_path, callable_name = spec.factory.split(":", 1)
+            if not module_path or not callable_name:
+                raise ValueError(f"factory must be 'module.path:callable', got {spec.factory!r}")
             module = importlib.import_module(module_path)
             factory = getattr(module, callable_name)
-            registry._factories[spec.name] = factory
+            if not callable(factory):
+                raise TypeError(
+                    f"LLM provider factory {spec.factory!r} resolved to non-callable {factory!r}"
+                )
+            registry.register(name=spec.name, factory=factory)
         return registry
 
     def register(self, *, name: str, factory: Callable[[], ILLMProvider]) -> None:
@@ -108,6 +116,18 @@ class LLMProviderRegistry:
         instance = factory()
         self._instances[name] = instance
         return instance
+
+    async def aclose(self) -> None:
+        """Close any cached provider clients that expose ``aclose`` or ``close``."""
+        for instance in list(self._instances.values()):
+            aclose_fn = getattr(instance, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+            else:
+                close_fn = getattr(instance, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        self._instances.clear()
 
     def names(self) -> list[str]:
         return sorted(self._factories)

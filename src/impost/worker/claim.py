@@ -12,9 +12,16 @@ leaving SQLite unchanged.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import contextlib
+from collections.abc import AsyncGenerator, AsyncIterator
+from typing import cast
 
+import structlog
+
+from impost.observability.metrics import inc_runs_queued
 from impost.storage.protocol import IStorage, RunRow
+
+_LOG = structlog.get_logger(__name__)
 
 POLL_BACKOFF_S = 1.0
 
@@ -23,9 +30,12 @@ async def claim_next(
     *, storage: IStorage, worker_id: str, expected_generation: int
 ) -> RunRow | None:
     """Single attempt to claim — does NOT loop (caller is responsible)."""
-    return await storage.claim_next_queued_run(
+    run = await storage.claim_next_queued_run(
         worker_id=worker_id, expected_generation=expected_generation
     )
+    if run is not None:
+        inc_runs_queued(-1)
+    return run
 
 
 async def claim_forever(
@@ -44,8 +54,8 @@ async def claim_forever(
     idle latency from POLL_BACKOFF_S to sub-ms on Postgres; SQLite emits
     a sentinel tick every POLL_BACKOFF_S so behavior is unchanged there.
 
-    ``expected_generation`` fences the claim on the worker row (D2): once
-    the operator kills the worker, the claim is refused and the loop idles.
+    Transient listener or DB errors trigger reconnect with backoff rather
+    than crashing the worker process.
     """
     # Initial drain: pick up anything that was already queued at startup.
     while not stop.is_set():
@@ -56,16 +66,36 @@ async def claim_forever(
             break
         yield run
 
-    # Now listen for new enqueues; each wake triggers a re-drain.
-    async for _signal in storage.listen_for_run_enqueued(stop=stop):
-        if stop.is_set():
-            break
-        # Drain everything currently queued — multiple enqueues may have
-        # arrived between notifications.
-        while not stop.is_set():
-            run = await claim_next(
-                storage=storage, worker_id=worker_id, expected_generation=expected_generation
+    # Now listen for new enqueues with reconnect on transient errors; each
+    # wake triggers a re-drain.
+    while not stop.is_set():
+        listener = cast(
+            AsyncGenerator[str, None],
+            storage.listen_for_run_enqueued(stop=stop),
+        )
+        try:
+            async for _signal in listener:
+                if stop.is_set():
+                    break
+                while not stop.is_set():
+                    run = await claim_next(
+                        storage=storage,
+                        worker_id=worker_id,
+                        expected_generation=expected_generation,
+                    )
+                    if run is None:
+                        break
+                    yield run
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning(
+                "claim_listener_error_reconnecting",
+                worker_id=worker_id,
+                error=str(exc),
             )
-            if run is None:
-                break
-            yield run
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=POLL_BACKOFF_S)
+        finally:
+            with contextlib.suppress(BaseException):
+                await listener.aclose()

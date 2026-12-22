@@ -24,6 +24,37 @@ from impost.tools.gateway import ToolGateway
 _LOG = structlog.get_logger(__name__)
 
 
+async def _safe_append_event(
+    storage: IStorage, *, run_id: str, kind: str, payload: dict[str, object]
+) -> None:
+    try:
+        await storage.append_event(run_id=run_id, kind=kind, payload=payload)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning(
+            "compensation_event_append_failed",
+            run_id=run_id,
+            kind=kind,
+            error=str(exc),
+        )
+
+
+async def _safe_mark_compensation(
+    storage: IStorage, *, saga_id: str, step_seq: int, status: str
+) -> bool:
+    try:
+        await storage.mark_compensation(saga_id=saga_id, step_seq=step_seq, status=status)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _LOG.error(
+            "compensation_mark_failed",
+            saga_id=saga_id,
+            step_seq=step_seq,
+            target_status=status,
+            error=str(exc),
+        )
+        return False
+
+
 async def compensate_saga(
     *,
     saga_id: str,
@@ -41,12 +72,17 @@ async def compensate_saga(
     Side effects:
     - saga.status transitions to "compensating" at start, then to
       "compensated" / "compensation_failed" at end.
-    - Each compensation row's status transitions to "completed" or "failed".
+    - Each compensation row's status transitions to "in_progress" before
+      dispatch, then "completed" or "failed".
     - compensation_started + compensation_completed events written per row
       via storage.append_event(run_id=...). Failed compensators also write a
       compensation_failed event carrying the failure mode + step_seq so the
       failure is visible on the SSE stream without log-grepping.
     """
+    existing = await storage.get_saga(saga_id)
+    if existing is not None and existing.status == "compensated":
+        return True
+
     await storage.set_saga_status(saga_id=saga_id, status="compensating")
     pending = await storage.list_pending_compensations(saga_id=saga_id)
     # Reverse-order: undo most-recent first
@@ -65,10 +101,11 @@ async def compensate_saga(
                 compensator=comp.compensator,
                 step_seq=comp.step_seq,
             )
-            await storage.mark_compensation(
-                saga_id=saga_id, step_seq=comp.step_seq, status="failed"
+            await _safe_mark_compensation(
+                storage, saga_id=saga_id, step_seq=comp.step_seq, status="failed"
             )
-            await storage.append_event(
+            await _safe_append_event(
+                storage,
                 run_id=run_id,
                 kind="compensation_failed",
                 payload={
@@ -80,7 +117,16 @@ async def compensate_saga(
             all_ok = False
             continue
 
-        await storage.append_event(
+        # Claim the compensation row as in_progress before dispatch so a
+        # concurrent list_pending_compensations will not pick it up twice.
+        if not await _safe_mark_compensation(
+            storage, saga_id=saga_id, step_seq=comp.step_seq, status="in_progress"
+        ):
+            all_ok = False
+            continue
+
+        await _safe_append_event(
+            storage,
             run_id=run_id,
             kind="compensation_started",
             payload={
@@ -106,10 +152,11 @@ async def compensate_saga(
                 step_seq=comp.step_seq,
                 error=str(exc),
             )
-            await storage.mark_compensation(
-                saga_id=saga_id, step_seq=comp.step_seq, status="failed"
+            await _safe_mark_compensation(
+                storage, saga_id=saga_id, step_seq=comp.step_seq, status="failed"
             )
-            await storage.append_event(
+            await _safe_append_event(
+                storage,
                 run_id=run_id,
                 kind="compensation_failed",
                 payload={
@@ -131,10 +178,11 @@ async def compensate_saga(
                 code=result.error.code,
                 message=result.error.message,
             )
-            await storage.mark_compensation(
-                saga_id=saga_id, step_seq=comp.step_seq, status="failed"
+            await _safe_mark_compensation(
+                storage, saga_id=saga_id, step_seq=comp.step_seq, status="failed"
             )
-            await storage.append_event(
+            await _safe_append_event(
+                storage,
                 run_id=run_id,
                 kind="compensation_failed",
                 payload={
@@ -147,11 +195,15 @@ async def compensate_saga(
             )
             all_ok = False
         else:
-            await storage.mark_compensation(
-                saga_id=saga_id, step_seq=comp.step_seq, status="completed"
+            marked = await _safe_mark_compensation(
+                storage, saga_id=saga_id, step_seq=comp.step_seq, status="completed"
             )
+            if not marked:
+                all_ok = False
+                continue
             inc_saga_compensations_fired(1)
-            await storage.append_event(
+            await _safe_append_event(
+                storage,
                 run_id=run_id,
                 kind="compensation_completed",
                 payload={

@@ -35,7 +35,7 @@ async def _run() -> int:
         callable_ = getattr(module, request.tool_name)
         outcome = await asyncio.wait_for(callable_(request.args_json), timeout=request.timeout_s)
         if hasattr(outcome, "model_dump"):
-            value = outcome.model_dump()
+            value = outcome.model_dump(mode="json")
         elif isinstance(outcome, dict):
             value = outcome
         else:
@@ -58,7 +58,17 @@ async def _run() -> int:
             )
         )
 
-    sys.stdout.write(DispatchResponse(result=result.model_dump()).model_dump_json())
+    try:
+        serialized = DispatchResponse(result=result.model_dump(mode="json")).model_dump_json()
+    except Exception as ser_exc:  # noqa: BLE001
+        fallback = ToolResult(
+            error=ToolError(
+                code="serialization_error",
+                message=f"tool result is not JSON-serializable: {ser_exc}",
+            )
+        )
+        serialized = DispatchResponse(result=fallback.model_dump(mode="json")).model_dump_json()
+    sys.stdout.write(serialized)
     return 0
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from collections.abc import AsyncIterator
 from typing import Any
@@ -166,6 +167,7 @@ class RuntimeMediatedLLMProvider:
             input={"model": model, "temperature": temperature},
         )
         chunks: list[str] = []
+        completed = False
         try:
             async for chunk in self._delegate.stream(
                 messages, model=model, temperature=temperature, **kwargs
@@ -173,15 +175,32 @@ class RuntimeMediatedLLMProvider:
                 chunks.append(chunk)
                 await self._sink.append_event(kind="token", payload={"text": chunk})
                 yield chunk
+            await self._sink.complete_step(step_id=step.id, output={"chunks": chunks})
+            completed = True
         except Exception as exc:
             await self._sink.fail_step(
                 step_id=step.id,
                 error={"type": type(exc).__name__, "message": str(exc)},
             )
+            completed = True
             raise
-        await self._sink.complete_step(step_id=step.id, output={"chunks": chunks})
+        finally:
+            if not completed:
+                # GeneratorExit or CancelledError during early consumer break:
+                # mark step failed so it does not stay permanently pending.
+                with contextlib.suppress(Exception):
+                    await self._sink.fail_step(
+                        step_id=step.id,
+                        error={"type": "StreamClosedEarly", "message": "LLM stream closed early"},
+                    )
 
     # Pass-through methods voussoir/ctxforge may call (count_tokens, etc.)
-    def count_tokens(self, text: str) -> int:
-        result: int = self._delegate.count_tokens(text)
+    def count_tokens(self, text: str, *, model: str | None = None) -> int:
+        if model is not None:
+            try:
+                result: int = self._delegate.count_tokens(text, model=model)
+                return result
+            except TypeError:
+                pass
+        result = self._delegate.count_tokens(text)
         return result
